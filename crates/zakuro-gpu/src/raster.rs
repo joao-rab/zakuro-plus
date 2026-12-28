@@ -1607,6 +1607,11 @@ impl TextureCache {
         self.texels = 0;
     }
 
+    /// local: the pack whose pictures replace textures, if one does
+    pub fn pack(&self) -> Option<Arc<crate::pack::Pack>> {
+        self.pack.clone()
+    }
+
     /// drops every texture, memory having been put back like a save state had it
     pub fn forget(&mut self) {
         self.entries.clear();
@@ -6644,6 +6649,43 @@ mod tests {
             assert!(colors.len() > 8, "something worth comparing");
             assert!(pictures[0] == pictures[1], "at {scale}x");
         }
+    }
+
+    /// local: the renderer restarted at another scale keeps what the one before had drawn and not written back
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn restarting_at_another_scale_keeps_the_picture() {
+        const SIZE: u32 = 32;
+        let mut registers = target_registers();
+        registers[REG_VIEWPORT_WIDTH] = float24(SIZE as f32 / 2.0);
+        registers[REG_VIEWPORT_HEIGHT] = float24(SIZE as f32 / 2.0);
+        registers[REG_FRAMEBUFFER_DIMENSIONS] = SIZE | ((SIZE - 1) << 12) | 1 << 24;
+        let bytes = (SIZE * SIZE * 4) as usize;
+        let buffer = |memory: &mut ConsoleMemory| {
+            let mut out = vec![0; bytes];
+            memory.read(COLOR, &mut out);
+            out
+        };
+        let mut gpu = crate::Gpu::default();
+        if gpu.enable_hardware_renderer(1, None, None).is_err() {
+            return;
+        }
+        let mut memory = ConsoleMemory::default();
+        let mut expected = None;
+        // up, down and up again, each time w/ a draw still on the GPU
+        for (round, scale) in [3, 1, 4, 2].into_iter().enumerate() {
+            let color = [BLUE, RED, GREEN, BLUE][round];
+            rasterize_shaded(&registers, &mut memory, &mut gpu.resources, &cover(0.0, color));
+            gpu.restart_hardware_renderer(&mut memory, scale, None, None).unwrap().unwrap();
+            assert_eq!(gpu.scale(), scale);
+            let drawn = buffer(&mut memory);
+            assert!(drawn.iter().any(|&byte| byte != 0), "round {round}");
+            assert!(expected.as_ref() != Some(&drawn), "round {round} drew over the last");
+            expected = Some(drawn);
+        }
+        // nothing drawn since, another restart changes nothing in memory
+        gpu.restart_hardware_renderer(&mut memory, 3, None, None).unwrap().unwrap();
+        assert!(expected == Some(buffer(&mut memory)));
     }
 
     /// a draw in between goes into twins of the buffers it draws into,

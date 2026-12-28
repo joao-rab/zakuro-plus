@@ -680,6 +680,28 @@ impl Gpu {
         Ok(name)
     }
 
+    /// local: draws at another scale from now on, on a new renderer in place of the one running, the texture pack staying
+    /// memory gets what the old one drew first, and the new one takes each buffer from there at its next use
+    /// none when nothing is drawn on the host's GPU, an error leaves the drawing to software
+    #[cfg(feature = "vulkan")]
+    pub fn restart_hardware_renderer<M: GpuMemory>(
+        &mut self,
+        memory: &mut M,
+        scale: u32,
+        device: Option<std::sync::Arc<SharedDevice>>,
+        title: Option<u64>,
+    ) -> Option<Result<String, String>> {
+        self.resources.hardware.as_ref()?;
+        self.write_back_all(memory);
+        let pack = self.resources.textures.pack();
+        // the old one goes first, keeping its pipelines on disk for the new one to start from
+        self.resources.hardware = None;
+        self.forget_drawing();
+        let started = self.enable_hardware_renderer(scale, device, title);
+        self.set_texture_pack(pack);
+        Some(started)
+    }
+
     /// draws the texture pack's pictures in place of the textures they replace, or no pack's
     /// only the host's GPU draws them, so a pack waits for enable_hardware_renderer, and says if it's drawn
     pub fn set_texture_pack(&mut self, pack: Option<std::sync::Arc<pack::Pack>>) -> bool {

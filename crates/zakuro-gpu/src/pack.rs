@@ -85,6 +85,21 @@ impl Pack {
             }
             _ => Config::read(&top),
         };
+        // a folder inside the pack w/ a pack.json of its own saying which way up its PNGs are,
+        // for adding pictures dumped upright to a pack stored bottom up, or the other way around
+        let base = match nested {
+            Some(nested) if !top.is_file() => nested.clone(),
+            _ => top.clone(),
+        };
+        let folders: Vec<(PathBuf, bool)> = files
+            .iter()
+            .filter(|path| **path != base && path.file_name().is_some_and(|name| name == "pack.json"))
+            .filter_map(|path| Some((path.parent()?.to_path_buf(), own_orientation(path)?)))
+            .collect();
+        // the deepest folder around the file
+        let own = |path: &Path| folders.iter().filter(|(folder, _)| path.starts_with(folder)).max_by_key(|(folder, _)| folder.components().count()).map(|&(_, upright)| upright);
+        // those folders come first, what gets added to a pack replaces what it had
+        files.sort_by_key(|path| own(path).is_none());
         let mut materials: HashMap<u64, Arc<Material>> = HashMap::new();
         let (mut duplicates, mut other_formats) = (0, 0);
         for path in files {
@@ -98,7 +113,7 @@ impl Pack {
                         entry.insert(Arc::new(Material {
                             hash,
                             path: path.clone(),
-                            flipped: !config.upright,
+                            flipped: !own(&path).unwrap_or(config.upright),
                             state: Mutex::new(State::OnDisk),
                         }));
                     }
@@ -210,6 +225,14 @@ fn readers() -> &'static rayon::ThreadPool {
             .build()
             .expect("threads to read texture packs on")
     })
+}
+
+/// flip_png_files of a pack.json, only when it says so
+fn own_orientation(path: &Path) -> Option<bool> {
+    let bytes = std::fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let json: serde_json::Value = serde_json::from_str(&without_comments(text.trim_start_matches('\u{feff}'))).ok()?;
+    json["options"]["flip_png_files"].as_bool()
 }
 
 /// what pack.json says, or what holds without one
@@ -649,6 +672,16 @@ pub(crate) fn record(data: &[u8], texels: &[[u8; 4]], format: TextureFormat, wid
     };
     let mut record = record.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let (file, dump, scale, seen) = &mut *record;
+    // (the settings' folder and scale go over ZAKURO_DUMP_TEXTURES's)
+    if let Some((folder, wanted)) = DUMP.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone() {
+        if dump.as_ref() != Some(&folder) {
+            seen.clear();
+        }
+        *dump = Some(folder);
+        *scale = wanted;
+    } else if DUMPING.load(std::sync::atomic::Ordering::Relaxed) == false && std::env::var_os("ZAKURO_DUMP_TEXTURES").is_none() {
+        *dump = None;
+    }
     if !seen.insert(bytes) {
         return;
     }
@@ -680,10 +713,22 @@ pub(crate) fn record(data: &[u8], texels: &[[u8; 4]], format: TextureFormat, wid
     }
 }
 
-/// does ZAKURO_TEXTURE_HASHES or ZAKURO_DUMP_TEXTURES ask for textures
+/// does ZAKURO_TEXTURE_HASHES or ZAKURO_DUMP_TEXTURES ask for textures, or the settings (set_dump)
 pub(crate) fn recording() -> bool {
     static RECORDING: OnceLock<bool> = OnceLock::new();
-    *RECORDING.get_or_init(|| std::env::var_os("ZAKURO_TEXTURE_HASHES").is_some() || std::env::var_os("ZAKURO_DUMP_TEXTURES").is_some())
+    DUMPING.load(std::sync::atomic::Ordering::Relaxed)
+        || *RECORDING.get_or_init(|| std::env::var_os("ZAKURO_TEXTURE_HASHES").is_some() || std::env::var_os("ZAKURO_DUMP_TEXTURES").is_some())
+}
+
+/// local: texture dumping turned on and off while a game runs (the settings' Dump textures), into this folder at this scale
+static DUMPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DUMP: Mutex<Option<(PathBuf, u32)>> = Mutex::new(None);
+
+/// dumps each texture the game draws from now on into folder, at scale times its size, or stops with None
+pub fn set_dump(folder: Option<PathBuf>, scale: u32) {
+    let on = folder.is_some();
+    *DUMP.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = folder.map(|folder| (folder, scale.clamp(1, 8)));
+    DUMPING.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -849,6 +894,23 @@ mod tests {
 
     /// a pack put in w/ its title id's folder around it (how packs come) still gets its pack.json read,
     /// and a link back up doesn't get gone round
+    #[test]
+    fn a_folder_with_its_own_pack_json_has_its_own_orientation() {
+        let dir = std::env::temp_dir().join(format!("zakuro-pack-folders-{}", std::process::id()));
+        let added = dir.join("added");
+        std::fs::create_dir_all(&added).unwrap();
+        std::fs::write(dir.join("pack.json"), "{\"options\": {\"flip_png_files\": false}}").unwrap();
+        std::fs::write(added.join("pack.json"), "{\"options\": {\"flip_png_files\": true}}").unwrap();
+        for path in [dir.join("tex1_8x8_00000000000000AA_12.png"), dir.join("tex1_8x8_00000000000000BB_12.png"), added.join("tex1_8x8_00000000000000BB_12.png")] {
+            std::fs::write(path, b"").unwrap();
+        }
+        let pack = Pack::open(&dir).unwrap();
+        assert!(pack.materials[&0xAA].flipped);
+        assert!(!pack.materials[&0xBB].flipped);
+        assert!(pack.materials[&0xBB].path.starts_with(&added));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_pack_in_its_own_folders_finds_its_pack_json() {
         let dir = std::env::temp_dir().join(format!("zakuro-pack-nested-{}", std::process::id()));

@@ -88,6 +88,23 @@ fn images(system: &System) -> Images {
 }
 
 impl System {
+    /// local: the 3D drawn at another scale from now on, between frames, w/o a reset
+    pub fn set_resolution(&mut self, scale: u32) {
+        if self.config.resolution == scale {
+            return;
+        }
+        self.config.resolution = scale;
+        let linear_base = self.kernel.linear_base;
+        let title = self.title.as_ref().map(|title| title.program_id());
+        let device = self.config.device.clone();
+        let mut memory = GuestMemory { memory: &mut self.memory, linear_base, writes: 0 };
+        match self.gpu.restart_hardware_renderer(&mut memory, scale, device, title) {
+            Some(Ok(name)) => log::info!("drawing on {name} through Vulkan"),
+            Some(Err(error)) => log::warn!("{error}, drawing in software"),
+            None => {}
+        }
+    }
+
     /// the console as it is between frames, as a save state
     pub fn save_state(&mut self) -> Result<Vec<u8>, String> {
         // what the host GPU drew comes down first, so memory holds all of it
