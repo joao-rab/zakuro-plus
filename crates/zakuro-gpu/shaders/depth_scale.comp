@@ -1,0 +1,46 @@
+#version 450
+
+// a depth buffer scaled up or down between buffers, on a GPU that can't blit depth images
+// a buffer holds a word per depth and then a byte per stencil, rows bottom first
+// an invocation does 4 pixels, their depths and the word their stencils share
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Source { uint source[]; };
+layout(set = 0, binding = 1) buffer Target { uint target[]; };
+
+layout(push_constant) uniform Scale {
+    // the size at the console's res
+    uint width;
+    uint height;
+    uint n;
+    // up to n times the size, or down from it
+    uint up;
+    // the words the depths and the stencils start at in each buffer
+    uint source_depth;
+    uint source_stencil;
+    uint target_depth;
+    uint target_stencil;
+} scale;
+
+void main() {
+    uint wide = scale.up != 0u ? scale.width * scale.n : scale.width;
+    uint tall = scale.up != 0u ? scale.height * scale.n : scale.height;
+    // 2D so a big buffer stays inside a dispatch's 65535 groups a side
+    uint first = (gl_GlobalInvocationID.y * 65536u + gl_GlobalInvocationID.x) * 4u;
+    if (first >= wide * tall) {
+        return;
+    }
+    uint stencils = 0u;
+    for (uint k = 0u; k < 4u; k++) {
+        uint i = first + k;
+        uvec2 at = uvec2(i % wide, i / wide);
+        // up, the pixel this one is inside, down, the one at the middle of its square, like a nearest blit
+        uint from = scale.up != 0u
+            ? at.y / scale.n * scale.width + at.x / scale.n
+            : (at.y * scale.n + scale.n / 2u) * scale.width * scale.n + at.x * scale.n + scale.n / 2u;
+        target[scale.target_depth + i] = source[scale.source_depth + from];
+        uint stencil = (source[scale.source_stencil + (from >> 2)] >> ((from & 3u) * 8u)) & 0xFFu;
+        stencils |= stencil << (k * 8u);
+    }
+    target[scale.target_stencil + first / 4u] = stencils;
+}
