@@ -140,6 +140,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         fast_forwarding: false,
         focused: true,
         next_shown: Instant::now(),
+        pacing_grid: None,
         stop: false,
         camera: None,
         microphone: None,
@@ -459,6 +460,7 @@ struct App {
     fast_forwarding: bool,
     /// when fast forward shows its next frame, on a grid at the console's frame rate
     next_shown: Instant,
+    pacing_grid: Option<(Duration, Duration)>,
     stop: bool,
     /// what the running game's cameras were given to see, to give them another only when the settings change it
     camera: Option<(CameraSource, Option<PathBuf>)>,
@@ -1847,11 +1849,34 @@ impl App {
         // With either kind of VSync, not only a waiting presenter: "latest ready" doesn't count as waiting, but a driver
         // still held every present past the display's rate, and the game w/ it (90 a second ran slow at 75 Hz)
         let faster = (waits || self.settings.vsync) && frame_time() < self.display_refresh;
-        let unshown = if fast || faster { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
+        // One independent presentation deadline per display refresh. Select the
+        // emulated frame whose time interval contains that deadline.
+        let paced = playing && !fast && faster && self.settings.vsync;
+        let grid = paced.then_some((frame_time(), self.display_refresh));
+        if self.pacing_grid != grid {
+            self.pacing_grid = grid;
+            self.next_shown = Instant::now();
+            if paced {
+                log::info!("pacing-grid: enabled, interval {:.3} ms", self.display_refresh.as_secs_f64()*1000.);
+            }
+        }
+        let unshown = if paced {
+            self.next_shown > self.next_frame
+        } else if fast || faster { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
         if unshown {
             self.skipped += 1;
         } else {
             self.skipped = 0;
+            if paced {
+                let slack = self.next_shown.saturating_duration_since(Instant::now());
+                let coarse = slack.saturating_sub(Duration::from_micros(400));
+                if !coarse.is_zero() {
+                    std::thread::sleep(coarse);
+                }
+                while Instant::now() < self.next_shown {
+                    std::hint::spin_loop();
+                }
+            }
             let start = Instant::now();
             self.present(event_loop);
             // the next one a frame later, or right away after falling behind, at the console's rate on average
@@ -1863,7 +1888,15 @@ impl App {
             // local: never more than one showing ahead of now: shown 75 times a second w/ a 60th added each time, it ran
             // ahead of the clock (half a minute after a couple of minutes) and fast forward, waiting for it, showed nothing
             let now = Instant::now();
-            self.next_shown = (self.next_shown + every).clamp(now - every, now + every);
+            if paced {
+                // Recover from stalls without a burst of back-to-back presents.
+                self.next_shown += self.display_refresh;
+                if self.next_shown <= now {
+                    self.next_shown = now + self.display_refresh;
+                }
+            } else {
+                self.next_shown = (self.next_shown + every).clamp(now - every, now + every);
+            }
             self.spent.showing.add(start.elapsed());
             self.shown += 1;
         }
@@ -1905,8 +1938,20 @@ impl App {
         }
 
         let now = Instant::now();
-        if now < self.next_frame {
-            std::thread::sleep(self.next_frame - now);
+        // Allow bounded preparation time when a deadline falls near the
+        // beginning of the next frame. Never change the simulation clock.
+        let wake = if paced {
+            let period = frame_time();
+            let lead = Duration::from_millis(6).min(period);
+            // A skipped frame also costs CPU time, e.g. two steps in 13.33 ms.
+            let steps = self.next_shown.saturating_duration_since(self.next_frame)
+                .as_nanos().div_ceil(period.as_nanos()).clamp(1, 8) as u32;
+            self.next_frame.min(self.next_shown - lead * steps)
+        } else {
+            self.next_frame
+        };
+        if now < wake {
+            std::thread::sleep(wake - now);
         }
     }
 

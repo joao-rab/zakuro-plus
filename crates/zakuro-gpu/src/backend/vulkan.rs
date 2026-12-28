@@ -952,7 +952,30 @@ impl Presenter for VulkanPresenter {
             .wait_semaphores(&signal)
             .swapchains(&swapchains)
             .image_indices(&indices);
+        let submitted = std::time::Instant::now();
         let result = unsafe { self.swapchain_device.queue_present(self.queue, &present) };
+        // Measure host-side call spacing separately from time blocked in the driver.
+        thread_local! {
+            static SAMPLE: std::cell::RefCell<(Option<std::time::Instant>, Vec<u64>, u64)> =
+                std::cell::RefCell::new((None, Vec::with_capacity(300), 0));
+        }
+        let blocked = submitted.elapsed().as_micros() as u64;
+        SAMPLE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let (last, intervals, peak) = &mut *state;
+            if let Some(prev) = last.replace(submitted) {
+                intervals.push(submitted.duration_since(prev).as_micros() as u64);
+                *peak = (*peak).max(blocked);
+                if intervals.len() == 300 {
+                    intervals.sort_unstable();
+                    log::info!(target: "zakuro", "pacing-vk: 300 calls, intervals p50 {:.2} p95 {:.2} p99 {:.2} max {:.2} ms, peak present wait {:.2} ms",
+                        intervals[149] as f64/1000., intervals[284] as f64/1000., intervals[296] as f64/1000.,
+                        intervals[299] as f64/1000., *peak as f64/1000.);
+                    intervals.clear();
+                    *peak = 0;
+                }
+            }
+        });
 
         self.frame = (self.frame + 1) % FRAMES_IN_FLIGHT;
 
