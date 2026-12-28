@@ -78,7 +78,13 @@ pub struct Cpu {
 
     /// free running instruction counter, used for scheduling
     pub cycles: u64,
+    /// local: the share of a cycle the instrs since the last whole one made, at a clock over 100 (see CLOCK)
+    #[serde(skip)]
+    part: u32,
 }
+
+/// local: the CPU clock in percent of the console's, an overclock: at 200 an instr takes half a cycle
+pub static CLOCK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 
 impl Default for Cpu {
     fn default() -> Self {
@@ -114,6 +120,7 @@ impl Cpu {
             cp15: Cp15::new(),
             exclusive_addr: None,
             branched: false,
+            part: 0,
             halted: false,
             cycles: 0,
         }
@@ -303,7 +310,16 @@ impl Cpu {
     /// and the compiler's choice flips w/ unrelated changes to its callers
     #[inline(always)]
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> Option<Exit> {
-        self.cycles += 1;
+        let clock = CLOCK.load(std::sync::atomic::Ordering::Relaxed);
+        if clock <= 100 {
+            self.cycles += 1;
+        } else {
+            self.part += 100;
+            if self.part >= clock {
+                self.part -= clock;
+                self.cycles += 1;
+            }
+        }
         if self.cpsr.thumb {
             let addr = self.regs[PC];
             let opcode = bus.fetch16(addr) as u32;
@@ -317,6 +333,13 @@ impl Cpu {
             exit
         } else {
             let addr = self.regs[PC];
+            // local: the frame pacing tracer's watched functions (interpreter only), see watch
+            if watch::ON.load(std::sync::atomic::Ordering::Relaxed) {
+                watch::PC.store(addr, std::sync::atomic::Ordering::Relaxed);
+                if watch::PCS.iter().any(|pc| pc.load(std::sync::atomic::Ordering::Relaxed) == addr) {
+                    watch::hit(addr, self.regs[14], self.regs[0]);
+                }
+            }
             let opcode = bus.fetch32(addr);
             self.regs[PC] = addr.wrapping_add(8);
             let exit = arm::execute(self, bus, opcode);
@@ -360,5 +383,39 @@ impl std::fmt::Debug for Cpu {
             self.cpsr.mode,
             if self.cpsr.thumb { "Thumb" } else { "ARM" },
         )
+    }
+}
+
+/// local: calls to a few guest functions, counted by caller (lr), w/ the last r0 each passed; the frame pacing
+/// tracer (zakuro-core trace, ZAKURO_TRACE_PCS) sets the addresses and reads the counts. Interpreter only
+pub mod watch {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::sync::Mutex;
+
+    pub static ON: AtomicBool = AtomicBool::new(false);
+    pub static PCS: [AtomicU32; 4] = [AtomicU32::new(1), AtomicU32::new(1), AtomicU32::new(1), AtomicU32::new(1)];
+    /// the instr running (ARM, while ON), and a word whose writes get counted by the instr writing it: as a hit at
+    /// pc WRITTEN w/ that instr as the lr and the value as r0
+    pub static PC: AtomicU32 = AtomicU32::new(0);
+    pub static WRITE_AT: AtomicU32 = AtomicU32::new(1);
+    pub const WRITTEN: u32 = 0xFFFF_FFF0;
+    /// a word whose reads get counted the same way, at pc READ
+    pub static READ_AT: AtomicU32 = AtomicU32::new(1);
+    pub const READ: u32 = 0xFFFF_FFF1;
+    /// (pc, lr) -> (calls, last r0)
+    pub static HITS: Mutex<Option<HashMap<(u32, u32), (u32, u32)>>> = Mutex::new(None);
+
+    #[cold]
+    pub fn hit(pc: u32, lr: u32, r0: u32) {
+        let mut hits = HITS.lock().unwrap();
+        let entry = hits.get_or_insert_with(HashMap::new).entry((pc, lr)).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = r0;
+    }
+
+    /// the counts since the last take
+    pub fn take() -> Vec<((u32, u32), (u32, u32))> {
+        HITS.lock().unwrap().take().map(|hits| hits.into_iter().collect()).unwrap_or_default()
     }
 }

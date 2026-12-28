@@ -209,6 +209,10 @@ fn main() {
             }
         }
     }
+    // local: ZAKURO_CPU=200 runs recompiled code at twice the console's clock
+    if let Some(percent) = std::env::var("ZAKURO_CPU").ok().and_then(|v| v.parse().ok()) {
+        zakuro_core::recompiled::set_clock(percent);
+    }
     // ZAKURO_LOAD_AT=`frame:file` loads a saved state at that frame once and continues from the state's frame
     let mut load_at: Option<(u64, String)> = std::env::var("ZAKURO_LOAD_AT").ok().and_then(|spec| {
         let (at, file) = spec.split_once(':')?;

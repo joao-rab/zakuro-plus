@@ -433,6 +433,7 @@ const YIELD_TICKS: u64 = 20_000;
 
 /// svcSleepThread, (r0, r1) = nanos as a signed 64 bit value
 fn sleep_thread(system: &mut System) {
+    crate::trace::wait("SleepThread", system, 0);
     let nanos = (system.cpu.regs[0] as u64) | ((system.cpu.regs[1] as u64) << 32);
     let tick = system.cpu.cycles;
     // a zero sleep is a yield, and while others are ready the kernel runs them a bit even at lower priority
@@ -688,6 +689,11 @@ fn create_address_arbiter(system: &mut System) {
 
 /// svcArbitrateAddress, r0 = handle, r1 = addr, r2 = type, r3 = value, (r4, r5) = timeout in nanos, negative waits for good
 fn arbitrate_address(system: &mut System) {
+    // local: the frame pacing tracer, waits only (type 0 signals)
+    if system.cpu.regs[2] != 0 {
+        let address = system.cpu.regs[1];
+        crate::trace::wait("ArbitrateAddress", system, address);
+    }
     let handle = system.cpu.regs[0];
     let address = system.cpu.regs[1];
     let Some(kind) = ArbitrationType::from_raw(system.cpu.regs[2]) else {
@@ -777,6 +783,7 @@ fn arbitrate_address(system: &mut System) {
 
 /// svcWaitSynchronization1, r0 = handle, (r2, r3) = timeout in nanos
 fn wait_synchronization1(system: &mut System) {
+    crate::trace::wait("WaitSynchronization1", system, 0);
     let handle = system.cpu.regs[0];
     system.kernel.catch_up_timers(system.cpu.cycles);
     let timeout = (system.cpu.regs[2] as u64) | ((system.cpu.regs[3] as u64) << 32);
@@ -813,6 +820,7 @@ fn wait_synchronization1(system: &mut System) {
 
 /// svcWaitSynchronizationN, r0 = timeout low, r1 = handle array, r2 = count, r3 = wait for all, r4 = timeout high
 fn wait_synchronization_n(system: &mut System) {
+    crate::trace::wait("WaitSynchronizationN", system, 0);
     system.kernel.catch_up_timers(system.cpu.cycles);
     let handles_ptr = system.cpu.regs[1];
     let count = system.cpu.regs[2];

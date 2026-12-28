@@ -66,6 +66,41 @@ pub enum Stop {
     Declined,
 }
 
+/// local: the CPU clock for recompiled code, in percent: at 200 its instructions take half a cycle each, so more of
+/// them fit between two refreshes (an overclock, like Citra's). Off 100, the code answers its clock, waits and
+/// releases itself again; at another clock the host does (their ticks would be counted in instructions)
+static CLOCK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+
+/// local: sets the CPU clock for recompiled code, in percent of the console's (100 to 400)
+pub fn set_clock(percent: u32) {
+    CLOCK.store(percent.clamp(100, 400), std::sync::atomic::Ordering::Relaxed);
+    // and the interpreter's
+    zakuro_cpu::CLOCK.store(percent.clamp(100, 400), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline(always)]
+fn clock() -> u64 {
+    CLOCK.load(std::sync::atomic::Ordering::Relaxed) as u64
+}
+
+/// local: instructions the code may run in cycles
+#[inline(always)]
+fn to_instructions(cycles: u64) -> u64 {
+    match clock() {
+        100 => cycles,
+        clock => cycles.saturating_mul(clock) / 100,
+    }
+}
+
+/// local: cycles instructions take
+#[inline(always)]
+fn to_cycles(instructions: u64) -> u64 {
+    match clock() {
+        100 => instructions,
+        clock => instructions * 100 / clock,
+    }
+}
+
 /// what the callbacks reach thru the context
 struct Machine<'a> {
     /// the system the code runs in, the lib's out of it meanwhile
@@ -182,6 +217,9 @@ impl Machine<'_> {
             let floor = ctx.tick_end as i64 - due as i64;
             floor.clamp(i32::MIN as i64, i32::MAX as i64) as i32
         });
+        if clock() != 100 {
+            ctx.held_floor = NOTHING_HELD;
+        }
     }
 
     /// where the code may answer GetSystemTick itself from here, w/ the cycle count and budget the host just gave it
@@ -192,6 +230,9 @@ impl Machine<'_> {
             let floor = ctx.tick_end as i64 + ctx.tick_cost as i64 - due as i64;
             floor.clamp(i32::MIN as i64, i32::MAX as i64) as i32
         });
+        if clock() != 100 {
+            ctx.tick_floor = i32::MAX;
+        }
         self.held_from(ctx);
     }
 }
@@ -287,7 +328,7 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
         machine.ran += ran;
         // the clock, an instant wait and a dropped mutex, what titles call more than anything
         // w/o the rest of a step around them when that'd change nothing
-        let cycles = machine.cycles + ran;
+        let cycles = machine.cycles + to_cycles(ran);
         let at = ctx.r[15] | ctx.thumb as u32;
         let (event, deadline, limit, library) = (machine.event, machine.deadline, machine.limit, machine.library);
         let preempt = system.next_preempt;
@@ -333,7 +374,7 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
         };
         if let Some(budget) = done {
             machine.cycles = system.cpu.cycles;
-            ctx.budget = budget.min(i32::MAX as u64) as i32;
+            ctx.budget = to_instructions(budget).min(i32::MAX as u64) as i32;
             machine.went_on = true;
             library.in_place.set(library.in_place.get() + 1);
             machine.budget = ctx.budget;
@@ -373,13 +414,13 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
             return;
         }
         load(ctx, &mut system.cpu);
-        system.cpu.cycles = machine.cycles + ran;
+        system.cpu.cycles = machine.cycles + to_cycles(ran);
         let next = system.svc_in_place(number, machine.event, machine.deadline, machine.library);
         store(&system.cpu, ctx);
         machine.cycles = system.cpu.cycles;
         match next {
             Some((budget, event, limit)) => {
-                ctx.budget = budget.min(i32::MAX as u64) as i32;
+                ctx.budget = to_instructions(budget).min(i32::MAX as u64) as i32;
                 machine.event = event;
                 machine.limit = limit;
                 machine.went_on = true;
@@ -531,7 +572,7 @@ impl Library {
     /// the lib must be out of the system, the code gets it to itself
     pub fn run(&self, system: &mut System, budget: u64, deadline: Option<u64>, event: Option<u64>, limit: u64) -> (u64, Stop, Option<u64>) {
         let system: *mut System = system;
-        let budget = budget.min(i32::MAX as u64) as i32;
+        let budget = to_instructions(budget).min(i32::MAX as u64) as i32;
         // safe bc everything the code reaches of the system comes from this one ptr, nothing else uses it till the run's over
         let (cycles, read_pages, write_pages, vfp, fpscr) = unsafe {
             let (read_pages, write_pages) = (*system).memory.page_tables();
@@ -590,7 +631,7 @@ impl Library {
         }
         // safe, same as above
         let due = unsafe { (*system).tick_due(event, deadline) };
-        let lends = self.code.abi() >= 8;
+        let lends = self.code.abi() >= 8 && clock() == 100;
         let mut machine = Machine {
             system,
             library: self,
@@ -646,7 +687,7 @@ impl Library {
         load(&ctx, cpu);
         let ran = machine.budget.saturating_sub(ctx.budget.max(0)).max(0) as u64;
         // the interpreter counted the instrs it ran for the code, the budget has them already
-        cpu.cycles = machine.cycles + ran;
+        cpu.cycles = machine.cycles + to_cycles(ran);
         (machine.ran + ran, stop, machine.event)
     }
 }

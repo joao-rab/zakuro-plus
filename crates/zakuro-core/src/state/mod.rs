@@ -200,6 +200,14 @@ impl System {
             }
         }
         self.cro = saved.cro;
+        // local: the state's code may differ from what was in memory (patched by a cheat or not), which the cheats
+        // only tell the library when they change a word, so it looks again
+        if let Some(library) = &mut self.recompiled {
+            if library.checks_itself() {
+                let stale = library.check(&mut self.memory);
+                log::info!("the state's code: {stale} functions differ from the recompiled ones");
+            }
+        }
         if let Some(library) = &mut self.recompiled {
             for module in &self.cro.modules {
                 library.place(&module.name, module.base, &mut self.memory);

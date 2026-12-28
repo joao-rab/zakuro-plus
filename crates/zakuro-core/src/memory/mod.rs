@@ -896,6 +896,10 @@ impl Bus for Memory {
 
     #[inline(always)]
     fn read32(&mut self, addr: u32) -> u32 {
+        // local: the tracer's watched word for reads (ZAKURO_TRACE_READS, interpreter only)
+        if addr == zakuro_cpu::watch::READ_AT.load(std::sync::atomic::Ordering::Relaxed) {
+            zakuro_cpu::watch::hit(zakuro_cpu::watch::READ, zakuro_cpu::watch::PC.load(std::sync::atomic::Ordering::Relaxed), 0);
+        }
         let offset = (addr & PAGE_MASK) as usize;
         if offset <= PAGE_SIZE as usize - 4 {
             match self.cpu_page_read(addr, 4) {
@@ -920,6 +924,9 @@ impl Bus for Memory {
 
     #[inline(always)]
     fn write8(&mut self, addr: u32, value: u8) {
+        if addr & !3 == zakuro_cpu::watch::WRITE_AT.load(std::sync::atomic::Ordering::Relaxed) {
+            zakuro_cpu::watch::hit(zakuro_cpu::watch::WRITTEN, zakuro_cpu::watch::PC.load(std::sync::atomic::Ordering::Relaxed), value as u32);
+        }
         if self.write_log.is_some() {
             self.note_write(addr, 1);
         }
@@ -931,6 +938,10 @@ impl Bus for Memory {
 
     #[inline(always)]
     fn write16(&mut self, addr: u32, value: u16) {
+        // local: the tracer's watched word, halfword stores into it too
+        if addr & !3 == zakuro_cpu::watch::WRITE_AT.load(std::sync::atomic::Ordering::Relaxed) {
+            zakuro_cpu::watch::hit(zakuro_cpu::watch::WRITTEN, zakuro_cpu::watch::PC.load(std::sync::atomic::Ordering::Relaxed), value as u32);
+        }
         if self.write_log.is_some() {
             self.note_write(addr, 2);
         }
@@ -948,6 +959,10 @@ impl Bus for Memory {
 
     #[inline(always)]
     fn write32(&mut self, addr: u32, value: u32) {
+        // local: the frame pacing tracer's watched word (ZAKURO_TRACE_WRITES, interpreter only)
+        if addr == zakuro_cpu::watch::WRITE_AT.load(std::sync::atomic::Ordering::Relaxed) {
+            zakuro_cpu::watch::hit(zakuro_cpu::watch::WRITTEN, zakuro_cpu::watch::PC.load(std::sync::atomic::Ordering::Relaxed), value);
+        }
         if self.write_log.is_some() {
             self.note_write(addr, 4);
         }

@@ -18,6 +18,7 @@ pub mod room;
 pub mod recompiled;
 pub mod services;
 pub mod state;
+pub mod trace;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -141,6 +142,8 @@ struct Pacing {
 }
 
 pub struct System {
+    /// local: the buffer each screen shows and whether it changed, see take_new_picture
+    pictured: [(u32, bool); 2],
     pub cpu: Cpu,
     pub memory: Memory,
     pub kernel: Kernel,
@@ -216,6 +219,22 @@ pub struct System {
 /// a title keeping time by frames drifts ahead of its sound otherwise, rhythm game notes slide off the music over a song
 pub const CYCLES_PER_FRAME: u64 = 4_481_136;
 
+/// local: the screens' refresh in cycles, CYCLES_PER_FRAME unless set_refresh_hz made them refresh more often
+/// (the console's clock stays, so a title sees more refreshes a second, not a faster CPU)
+static REFRESH_CYCLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(CYCLES_PER_FRAME);
+
+/// local: the cycles between two refreshes
+#[inline]
+pub fn cycles_per_frame() -> u64 {
+    REFRESH_CYCLES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// local: makes the screens refresh hz times a second (60 for the console's own ~59.83), b4 a game starts
+pub fn set_refresh_hz(hz: u32) {
+    let cycles = if hz <= 60 { CYCLES_PER_FRAME } else { (CYCLES_PER_FRAME * 60 / hz as u64).max(1) };
+    REFRESH_CYCLES.store(cycles, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// cycles per audio frame, 160 samples of exactly 8192 cycles each (the DSP's 32728 Hz is the cpu clock / 8192)
 pub const CYCLES_PER_AUDIO_FRAME: u64 = 160 * 8192;
 /// samples the DSP plays per second, one every 8192 cycles
@@ -253,6 +272,7 @@ impl System {
             kernel: Kernel::new(0, memory::MemoryRegion::Application, linear_heap_base(0)),
             services,
             gpu: Gpu::new(),
+            pictured: [(0, false); 2],
             renderer: Box::new(SoftwareRenderer::default()),
             title: None,
             dlc: Vec::new(),
@@ -277,7 +297,7 @@ impl System {
             history_index: 0,
             frames: 0,
             boot_clock,
-            next_frame_boundary: CYCLES_PER_FRAME,
+            next_frame_boundary: cycles_per_frame(),
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
             next_preempt: PREEMPT_INTERVAL,
             profile: None,
@@ -339,7 +359,7 @@ impl System {
                 StepOutcome::Faulted => return FrameOutcome::Faulted,
             }
         }
-        self.next_frame_boundary = self.cpu.cycles + CYCLES_PER_FRAME;
+        self.next_frame_boundary = self.cpu.cycles + cycles_per_frame();
         self.end_frame();
         FrameOutcome::Completed
     }
@@ -355,7 +375,7 @@ impl System {
 
         // fire the end of frame work on time even when a tool is stepping, else a title waiting on vblank never wakes
         if self.cpu.cycles >= self.next_frame_boundary {
-            self.next_frame_boundary = self.cpu.cycles + CYCLES_PER_FRAME;
+            self.next_frame_boundary = self.cpu.cycles + cycles_per_frame();
             self.end_frame();
         }
         if self.cpu.cycles >= self.next_audio_frame {
@@ -369,7 +389,7 @@ impl System {
 
         if self.kernel.current_thread.is_none() {
             // everything's blocked
-            let mut limit = deadline.unwrap_or(self.cpu.cycles + CYCLES_PER_FRAME);
+            let mut limit = deadline.unwrap_or(self.cpu.cycles + cycles_per_frame());
             // an audio thread waits on the DSP's interrupt, which only fires at an audio frame boundary, skipping one would lose it
             if self.services.dsp.running {
                 limit = limit.min(self.next_audio_frame);
@@ -932,6 +952,11 @@ impl System {
     fn end_frame(&mut self) {
         self.idle_interrupted(false);
         self.frames += 1;
+        // local: the frame pacing tracer, ZAKURO_TRACE_FRAMES=1
+        if trace::on() {
+            let memory = &mut self.memory;
+            trace::vblank(|addr| memory.peek32(addr));
+        }
         if self.frames.is_multiple_of(hints::SAVE_EVERY) {
             if let Some(hints) = &mut self.hints {
                 hints.save();
@@ -1067,8 +1092,20 @@ impl System {
         stride: u32,
         format: u32,
     ) {
+        trace::picture(screen, left);
+        // local: a screen shown another buffer is a picture of the game's, for the fps meter
+        if let Some(shown) = self.pictured.get_mut(screen as usize) {
+            if shown.0 != left {
+                *shown = (left, true);
+            }
+        }
         self.gpu
             .set_framebuffer(screen, active, left, right, stride, format);
+    }
+
+    /// local: did the game show a new picture on either screen since the last call
+    pub fn take_new_picture(&mut self) -> bool {
+        self.pictured.iter_mut().fold(false, |new, shown| std::mem::take(&mut shown.1) || new)
     }
 
     pub fn submit_command_list(&mut self, paddr: u32, size: u32) {
