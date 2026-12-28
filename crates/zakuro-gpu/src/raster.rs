@@ -4778,7 +4778,6 @@ mod tests {
     #[test]
     fn depth_buffers_over_one_memory_share_it_on_the_gpu() {
         const TALL_COLOR: u32 = 0x5000;
-        // depth 0.5 at clip z -0.5, apart from the 0 memory starts with
         let target_registers = || {
             let mut registers = target_registers();
             registers[REG_DEPTHMAP_ENABLE] = 1;
@@ -4789,15 +4788,18 @@ mod tests {
         // writes depth, w/ no test
         let mut short = target_registers();
         short[REG_DEPTH_COLOR_MASK] |= 1 << 12;
-        // 8 by 16 over the same depth, drawing where its depth equals what's there
+        // The probe passes on either written depth and fails on untouched zero.
+        // Leave room for the rounding difference between float depth and the guest's 24 bits.
+        let probe = -0.125;
+        // 8 by 16 over the same depth, testing for a stored depth greater than the probe.
         let mut tall = target_registers();
         tall[REG_COLOR_BUFFER_ADDRESS] = TALL_COLOR >> 3;
         tall[REG_FRAMEBUFFER_DIMENSIONS] = 8 | (15 << 12) | 1 << 24;
         tall[REG_VIEWPORT_HEIGHT] = float24(8.0);
-        tall[REG_DEPTH_COLOR_MASK] |= 1 | (2 << 4);
+        tall[REG_DEPTH_COLOR_MASK] |= 1 | (4 << 4);
         // and the short one testing the same way
         let mut again = target_registers();
-        again[REG_DEPTH_COLOR_MASK] |= 1 | (2 << 4);
+        again[REG_DEPTH_COLOR_MASK] |= 1 | (4 << 4);
 
         let mut outputs = Vec::new();
         for share in [false, true] {
@@ -4813,18 +4815,18 @@ mod tests {
             };
             for z in [-0.5, -0.25] {
                 rasterize_shaded(&short, &mut memory, &mut resources, &cover(z, RED));
-                rasterize_shaded(&tall, &mut memory, &mut resources, &cover(z, GREEN));
+                rasterize_shaded(&tall, &mut memory, &mut resources, &cover(probe, GREEN));
                 // back again, the rows return
-                rasterize_shaded(&again, &mut memory, &mut resources, &cover(z, BLUE));
+                rasterize_shaded(&again, &mut memory, &mut resources, &cover(probe, BLUE));
                 // the CPU reading the depth gets it from whichever holds it
                 resources.hardware.as_mut().unwrap().sync_depth(&mut memory, DEPTH, 8 * 16 * 4).unwrap();
                 resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
                 keep(&mut memory);
                 // handed over, written back by the taker, then used by the giver, which takes memory again
                 rasterize_shaded(&short, &mut memory, &mut resources, &cover(z, RED));
-                rasterize_shaded(&tall, &mut memory, &mut resources, &cover(z, GREEN));
+                rasterize_shaded(&tall, &mut memory, &mut resources, &cover(probe, GREEN));
                 resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
-                rasterize_shaded(&again, &mut memory, &mut resources, &cover(z, BLUE));
+                rasterize_shaded(&again, &mut memory, &mut resources, &cover(probe, BLUE));
                 resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
                 keep(&mut memory);
             }
