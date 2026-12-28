@@ -130,6 +130,12 @@ pub struct VulkanPresenter {
     stereo: Stereo,
     /// set when the swapchain no longer matches the window
     stale: bool,
+    /// local: the VSync setting, presents in step w/ the display (fifo)
+    vsync: bool,
+    /// local: VSync by plain FIFO even where the latest ready mode is there
+    classic: bool,
+    /// local: can the device present the latest ready picture at each refresh
+    latest_ready: bool,
 }
 
 impl VulkanPresenter {
@@ -186,7 +192,10 @@ impl VulkanPresenter {
         // so the screens it draws get shown from its images instead of copied out and back up again,
         // ZAKURO_COPY_SCREENS keeps the copies
         let copy = std::env::var_os("ZAKURO_COPY_SCREENS").is_some();
-        let swapchain_extension = [ash::khr::swapchain::NAME.as_ptr()];
+        // local: and the VSync mode that doesn't queue, where there is one
+        let latest_ready = crate::latest_ready::supported(&instance, physical_device);
+        let mut swapchain_extension = vec![ash::khr::swapchain::NAME.as_ptr()];
+        swapchain_extension.extend(latest_ready.map(CStr::as_ptr));
         let shared = if copy || !can_render(&instance, physical_device, queue_family) {
             None
         } else {
@@ -206,9 +215,13 @@ impl VulkanPresenter {
                     .queue_priorities(&priorities)];
                 let mut extensions = swapchain_extension.to_vec();
                 extensions.extend(crate::instance::portability_subset(&instance, physical_device).map(CStr::as_ptr));
-                let device_info = vk::DeviceCreateInfo::default()
+                let mut device_info = vk::DeviceCreateInfo::default()
                     .queue_create_infos(&queue_info)
                     .enabled_extension_names(&extensions);
+                let mut feature = crate::latest_ready::Features::new();
+                if latest_ready.is_some() {
+                    device_info.p_next = std::ptr::from_mut(&mut feature).cast_const().cast();
+                }
                 unsafe { instance.create_device(physical_device, &device_info, None) }
                     .map_err(vk_fail("creating the device"))?
             }
@@ -408,6 +421,9 @@ impl VulkanPresenter {
             integer: false,
             stereo: Stereo::default(),
             stale: false,
+            vsync: false,
+            classic: false,
+            latest_ready: latest_ready.is_some(),
         };
 
         presenter.build_swapchain()?;
@@ -443,7 +459,9 @@ impl VulkanPresenter {
             return Ok(());
         }
 
-        let mut image_count = capabilities.min_image_count + 1;
+        // local: one more with VSync by the latest ready picture, so there's one to draw on while another waits
+        let spare = 1 + u32::from(self.vsync && self.latest_ready && !self.classic);
+        let mut image_count = capabilities.min_image_count + spare;
         if capabilities.max_image_count > 0 && image_count > capabilities.max_image_count {
             image_count = capabilities.max_image_count;
         }
@@ -461,16 +479,22 @@ impl VulkanPresenter {
             Ok("fifo") => vec![vk::PresentModeKHR::FIFO],
             Ok("immediate") => vec![vk::PresentModeKHR::IMMEDIATE],
             Ok("mailbox") => vec![vk::PresentModeKHR::MAILBOX],
-            _ => vec![vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO],
+            // local: the latest ready picture at each refresh where it can, FIFO's full queue held the renderer's
+            // work (same queue) until the display's refresh, and the emulation with it
+            _ if self.vsync && self.latest_ready && !self.classic => vec![crate::latest_ready::MODE, vk::PresentModeKHR::FIFO],
+            _ if self.vsync => vec![vk::PresentModeKHR::FIFO],
+            // local: immediate where there's no mailbox, or VSync off would be the same as on
+            _ => vec![vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::FIFO],
         };
         let present_mode = wanted.into_iter().find(|mode| present_modes.contains(mode)).unwrap_or(vk::PresentModeKHR::FIFO);
         self.waits = present_mode == vk::PresentModeKHR::FIFO;
-        if self.swapchain == vk::SwapchainKHR::null() {
+        {
             let name = |mode: vk::PresentModeKHR| match mode {
                 vk::PresentModeKHR::FIFO => "fifo".to_owned(),
                 vk::PresentModeKHR::MAILBOX => "mailbox".to_owned(),
                 vk::PresentModeKHR::IMMEDIATE => "immediate".to_owned(),
                 vk::PresentModeKHR::FIFO_RELAXED => "fifo relaxed".to_owned(),
+                crate::latest_ready::MODE => "fifo latest ready".to_owned(),
                 other => format!("mode {}", other.as_raw()),
             };
             let all: Vec<String> = present_modes.iter().copied().map(name).collect();
@@ -594,6 +618,15 @@ impl VulkanPresenter {
     /// the device, for the renderer to draw on, when it can share it
     pub fn shared_device(&self) -> Option<Arc<SharedDevice>> {
         self.shared.clone()
+    }
+
+    /// local: turns VSync on or off, the next frame builds the swapchain again
+    pub fn set_vsync(&mut self, vsync: bool, classic: bool) {
+        if self.vsync != vsync || self.classic != classic {
+            self.vsync = vsync;
+            self.classic = classic;
+            self.stale = true;
+        }
     }
 
     /// does a present wait for the display, instead of handing the frame over and moving on

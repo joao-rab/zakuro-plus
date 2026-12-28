@@ -156,6 +156,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         held_keys: Default::default(),
         pad_shortcuts_held: Vec::new(),
         combo_capture: Vec::new(),
+        display_refresh: FRAME_TIME,
         nav: Default::default(),
         nav_waited: false,
     };
@@ -485,6 +486,8 @@ struct App {
     textures_live: Option<bool>,
     /// local: the keys held down, for the Controls tab's test line
     held_keys: std::collections::HashSet<KeyCode>,
+    /// local: how often the monitor the window is on refreshes, frames come no faster than that
+    display_refresh: Duration,
     /// local: the menus driven by a controller, and whether a binding was waiting at the last step
     nav: padnav::PadNav,
     nav_waited: bool,
@@ -526,6 +529,15 @@ impl std::fmt::Display for Times {
 /// one 3DS frame, about 16.71 ms
 const FRAME_TIME: Duration =
     Duration::from_nanos(zakuro_core::CYCLES_PER_FRAME * 1_000_000_000 / zakuro_core::kernel::thread::CPU_CLOCK_HZ);
+
+/// local: how long the monitor the window is on takes to refresh, a 60th of a second when it doesn't say
+fn display_refresh(window: &Window) -> Duration {
+    window
+        .current_monitor()
+        .and_then(|monitor| monitor.refresh_rate_millihertz())
+        .filter(|&millihertz| millihertz >= 20_000)
+        .map_or(FRAME_TIME, |millihertz| Duration::from_nanos(1_000_000_000_000 / millihertz as u64))
+}
 
 /// local: one refresh of the screens as they run now, FRAME_TIME unless the frame rate setting made them refresh faster
 fn frame_time() -> Duration {
@@ -649,12 +661,15 @@ impl ApplicationHandler for App {
         });
         match backend {
             Ok((window, mut backend)) => {
+                self.display_refresh = display_refresh(&window);
                 log::info!("presenting with the {} backend", backend.name());
                 backend.set_layout(self.layout.screens());
                 backend.set_orientation(self.orientation.screen_orientation());
                 backend.set_top_width(self.active.top_shape.width());
                 backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
                 backend.set_stereo(self.active.stereo());
+                // local
+                backend.set_vsync(self.settings.vsync, self.settings.vsync_classic);
                 self.gui = Some(Gui::new(&window));
                 self.window = Some(window);
                 self.backend = Some(backend);
@@ -694,6 +709,12 @@ impl ApplicationHandler for App {
         };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            // local: on another monitor, its refresh
+            WindowEvent::Moved(_) => {
+                if let Some(window) = &self.window {
+                    self.display_refresh = display_refresh(window);
+                }
+            }
             // keys let go while another window has the keyboard never come
             WindowEvent::Focused(true) => self.focused = true,
             WindowEvent::Focused(false) => {
@@ -1449,6 +1470,8 @@ impl App {
             backend.set_top_width(self.active.top_shape.width());
             backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
             backend.set_stereo(self.active.stereo());
+            // local
+            backend.set_vsync(self.settings.vsync, self.settings.vsync_classic);
         }
         let scale = if self.options.scale.is_none() { self.active.scale.max(1) } else { self.scale };
         if scale != self.scale || self.active.layout != self.layout || self.active.orientation != self.orientation || self.active.top_shape != self.top_shape {
@@ -1789,6 +1812,10 @@ impl App {
             self.fast_forwarding = fast;
             // local: the first fast forwarded frame shows right away
             self.next_shown = Instant::now();
+            // local: fast forward doesn't wait for the display, w/ VSync on the game was held to its refresh on some maps
+            if let Some(backend) = &mut self.backend {
+                backend.set_vsync(self.settings.vsync && !fast, self.settings.vsync_classic);
+            }
             if !fast {
                 // back at the console's pace; the sound goes on, its speed easing back to the game's
                 self.next_frame = Instant::now();
@@ -1816,7 +1843,11 @@ impl App {
         // fast forward shows them at the console's frame rate, waiting on the display for no more
         let behind = Instant::now() > self.next_frame;
         let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
-        let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
+        // local: refreshing faster than the display, the frames between two of its refreshes go unshown, like fast forward's
+        // With either kind of VSync, not only a waiting presenter: "latest ready" doesn't count as waiting, but a driver
+        // still held every present past the display's rate, and the game w/ it (90 a second ran slow at 75 Hz)
+        let faster = (waits || self.settings.vsync) && frame_time() < self.display_refresh;
+        let unshown = if fast || faster { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
         if unshown {
             self.skipped += 1;
         } else {
@@ -1824,8 +1855,15 @@ impl App {
             let start = Instant::now();
             self.present(event_loop);
             // the next one a frame later, or right away after falling behind, at the console's rate on average
+            // just under the display's rate when presents wait for it: at exactly its rate the queue stays full
+            let every = match (faster, waits) {
+                (true, _) => self.display_refresh + self.display_refresh / 200,
+                _ => FRAME_TIME,
+            };
+            // local: never more than one showing ahead of now: shown 75 times a second w/ a 60th added each time, it ran
+            // ahead of the clock (half a minute after a couple of minutes) and fast forward, waiting for it, showed nothing
             let now = Instant::now();
-            self.next_shown = (self.next_shown + FRAME_TIME).clamp(now - FRAME_TIME, now + FRAME_TIME);
+            self.next_shown = (self.next_shown + every).clamp(now - every, now + every);
             self.spent.showing.add(start.elapsed());
             self.shown += 1;
         }
@@ -1836,6 +1874,17 @@ impl App {
             self.last_title_update = Instant::now();
             if let Some(game) = &self.game {
                 let Spent { emulating, showing } = std::mem::take(&mut self.spent);
+                // local: w/ a game faster than the display, its real speed goes to the log every 5 seconds
+                static TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if frame_time() < self.display_refresh && TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 9 {
+                    log::info!(
+                        "pacing: {:.1} frames emulated (target {:.1}) and {shown:.1} shown a second, display {:.1} Hz, VSync {}",
+                        game.fps,
+                        1.0 / frame_time().as_secs_f64(),
+                        1.0 / self.display_refresh.as_secs_f64(),
+                        match (self.settings.vsync, self.settings.vsync_classic) { (false, _) => "off", (true, true) => "classic", _ => "new" }
+                    );
+                }
                 log::debug!(
                     target: "zakuro::fps",
                     "{:.1} frames emulated and {shown:.1} shown a second, emulating took {emulating}, showing {showing}",

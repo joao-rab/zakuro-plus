@@ -3,6 +3,8 @@
 pub mod backend;
 pub mod blend;
 #[cfg(feature = "vulkan")]
+mod latest_ready;
+#[cfg(feature = "vulkan")]
 mod device;
 #[cfg(feature = "vulkan")]
 mod instance;

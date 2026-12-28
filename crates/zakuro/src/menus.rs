@@ -959,6 +959,14 @@ impl Menus {
                 ui.add(egui::DragValue::new(&mut self.custom.0).range(320..=7680).speed(4.0));
             });
         }
+        look::row(ui, help, "VSync", "no tearing, in step with the monitor", "Classic and No queue show each picture in step with the monitor, without tearing. Classic lines pictures up and can stutter; No queue shows the newest one (where the graphics card can, else it is like Classic). Off doesn't wait and can tear. It changes at once.", |ui| {
+            let mut mode = match (settings.vsync, settings.vsync_classic) { (false, _) => 0u8, (true, true) => 1, (true, false) => 2 };
+            look::segments(ui, &mut mode, &[(0, tr("Off")), (1, tr("Classic")), (2, tr("No queue"))]);
+            settings.vsync = mode != 0;
+            if mode != 0 {
+                settings.vsync_classic = mode == 1;
+            }
+        });
         look::row(ui, help, "Remember window position", "", "Opens the window where it was when the game last closed, instead of where Windows puts it.", |ui| {
             look::switch(ui, &mut settings.remember_position);
         });

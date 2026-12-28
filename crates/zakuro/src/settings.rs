@@ -785,6 +785,10 @@ pub struct Settings {
     pub fullscreen: bool,
     /// local: open the window where it was when the program last closed
     pub remember_position: bool,
+    /// local: show frames in step w/ the display
+    pub vsync: bool,
+    /// local: VSync by the queue (plain FIFO) instead of the latest ready picture, where the GPU has both
+    pub vsync_classic: bool,
     /// local: the controller's B confirms in the menus and A cancels
     pub pad_swap_confirm: bool,
     /// local: the CPU clock for recompiled code, in percent of the console's
@@ -842,6 +846,8 @@ impl Default for Settings {
             window_size: None,
             fullscreen: false,
             remember_position: false,
+            vsync: false,
+            vsync_classic: false,
             pad_swap_confirm: false,
             cpu_clock: 100,
             window_position: None,

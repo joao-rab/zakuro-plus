@@ -6216,6 +6216,12 @@ pub(crate) fn render_device(
     if dynamic.logic_op {
         info = info.push_next(&mut logic_op_state);
     }
+    // local: the presenter's VSync mode that drops late pictures, its feature goes in the chain by hand (ash lacks it)
+    let mut latest_ready = crate::latest_ready::Features::new();
+    if crate::latest_ready::NAMES.iter().any(|name| extra.contains(&name.as_ptr())) {
+        latest_ready.p_next = info.p_next.cast_mut();
+        info.p_next = std::ptr::from_ref(&latest_ready).cast();
+    }
     // safe bc the caller checked the device has all of this
     let device = unsafe { instance.create_device(physical, &info, None) }.map_err(vk_error("create a device"))?;
     // safe bc it's a queue the device was made w/

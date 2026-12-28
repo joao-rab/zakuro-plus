@@ -21,6 +21,8 @@ pub enum Backend {
         presenter: GlPresenter,
         context: PossiblyCurrentContext,
         surface: Surface<WindowSurface>,
+        /// local: the VSync setting
+        vsync: bool,
     },
     Vulkan(VulkanPresenter),
     /// no window output, used when a backend couldn't start but the emulator should still run
@@ -60,6 +62,7 @@ impl Backend {
                 presenter,
                 context,
                 surface,
+                ..
             } => {
                 presenter.resize(width, height);
                 surface.resize(
@@ -73,10 +76,27 @@ impl Backend {
         }
     }
 
-    /// does showing a frame wait for the display, the OpenGL swap waits for vblank
+    /// local: VSync on shows each frame in step w/ the display, off doesn't wait for it
+    pub fn set_vsync(&mut self, on: bool, classic: bool) {
+        match self {
+            Backend::OpenGl { context, surface, vsync, .. } => {
+                if *vsync != on {
+                    let interval = if on { SwapInterval::Wait(std::num::NonZeroU32::new(1).unwrap()) } else { SwapInterval::DontWait };
+                    match surface.set_swap_interval(context, interval) {
+                        Ok(()) => *vsync = on,
+                        Err(e) => log::warn!("could not set VSync: {e}"),
+                    }
+                }
+            }
+            Backend::Vulkan(presenter) => presenter.set_vsync(on, classic),
+            Backend::None => {}
+        }
+    }
+
+    /// does showing a frame wait for the display, the OpenGL swap waits for vblank w/ VSync on
     pub fn waits_for_display(&self) -> bool {
         match self {
-            Backend::OpenGl { .. } => true,
+            Backend::OpenGl { vsync, .. } => *vsync,
             Backend::Vulkan(presenter) => presenter.waits_for_display(),
             Backend::None => false,
         }
@@ -142,6 +162,7 @@ impl Backend {
                 presenter,
                 context,
                 surface,
+                ..
             } => {
                 presenter.present(top, bottom, right, overlay)?;
                 surface
@@ -223,6 +244,7 @@ fn create_opengl(
             presenter,
             context,
             surface,
+            vsync: true,
         },
     ))
 }
