@@ -4767,6 +4767,71 @@ mod tests {
         }
     }
 
+    /// two depth buffers over one address w/ different heights pass their
+    /// rows to each other on the GPU, and memory, pictures and reads come out as when they go thru memory
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn depth_buffers_over_one_memory_share_it_on_the_gpu() {
+        const TALL_COLOR: u32 = 0x5000;
+        // depth 0.5 at clip z -0.5, apart from the 0 memory starts with
+        let target_registers = || {
+            let mut registers = target_registers();
+            registers[REG_DEPTHMAP_ENABLE] = 1;
+            registers[REG_VIEWPORT_DEPTH_RANGE] = float24(-1.0);
+            registers[REG_VIEWPORT_DEPTH_NEAR] = float24(0.0);
+            registers
+        };
+        // writes depth, w/ no test
+        let mut short = target_registers();
+        short[REG_DEPTH_COLOR_MASK] |= 1 << 12;
+        // 8 by 16 over the same depth, drawing where its depth equals what's there
+        let mut tall = target_registers();
+        tall[REG_COLOR_BUFFER_ADDRESS] = TALL_COLOR >> 3;
+        tall[REG_FRAMEBUFFER_DIMENSIONS] = 8 | (15 << 12) | 1 << 24;
+        tall[REG_VIEWPORT_HEIGHT] = float24(8.0);
+        tall[REG_DEPTH_COLOR_MASK] |= 1 | (2 << 4);
+        // and the short one testing the same way
+        let mut again = target_registers();
+        again[REG_DEPTH_COLOR_MASK] |= 1 | (2 << 4);
+
+        let mut outputs = Vec::new();
+        for share in [false, true] {
+            let Ok(mut hardware) = hardware::Hardware::new() else { return };
+            hardware.depth_share = share;
+            let mut memory = ConsoleMemory::default();
+            let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+            let mut held = Vec::new();
+            let mut keep = |memory: &mut ConsoleMemory| {
+                let mut bytes = vec![0u8; 0x6000];
+                memory.read(0, &mut bytes);
+                held.push(bytes);
+            };
+            for z in [-0.5, -0.25] {
+                rasterize_shaded(&short, &mut memory, &mut resources, &cover(z, RED));
+                rasterize_shaded(&tall, &mut memory, &mut resources, &cover(z, GREEN));
+                // back again, the rows return
+                rasterize_shaded(&again, &mut memory, &mut resources, &cover(z, BLUE));
+                // the CPU reading the depth gets it from whichever holds it
+                resources.hardware.as_mut().unwrap().sync_depth(&mut memory, DEPTH, 8 * 16 * 4).unwrap();
+                resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
+                keep(&mut memory);
+                // handed over, written back by the taker, then used by the giver, which takes memory again
+                rasterize_shaded(&short, &mut memory, &mut resources, &cover(z, RED));
+                rasterize_shaded(&tall, &mut memory, &mut resources, &cover(z, GREEN));
+                resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
+                rasterize_shaded(&again, &mut memory, &mut resources, &cover(z, BLUE));
+                resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
+                keep(&mut memory);
+            }
+            let green = held[0][TALL_COLOR as usize..][..8 * 16 * 4].chunks(4).filter(|pixel| *pixel != [0; 4]).count();
+            assert_eq!(green, 64, "the tall buffer's test passes over the 8 rows drawn, share {share}");
+            outputs.push(held);
+        }
+        for (i, (through_memory, shared)) in outputs[0].iter().zip(&outputs[1]).enumerate() {
+            assert!(through_memory == shared, "memory differs at step {i}");
+        }
+    }
+
     /// memory written after the GPU drew over it by something that doesn't wait for the drawing stays when the drawing's written back
     #[cfg(feature = "vulkan")]
     #[test]

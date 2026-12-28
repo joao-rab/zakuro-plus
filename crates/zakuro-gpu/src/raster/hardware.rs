@@ -447,6 +447,9 @@ struct Surface {
     /// bytes a fill wrote after the GPU drew there, from the buffer's start,
     /// memory's from then on and none of the image's, what it drew past them still has to come down, around them
     stale: Option<(u32, u32)>,
+    /// rows of the image that don't hold what the shadow does, handed over to another surface (see take_rows):
+    /// they take memory's bytes b4 they're used, unless a fill clears them or newer rows come back over them first
+    behind: Option<(u32, u32)>,
     capture: Option<Capture>,
     /// when drawing scaled, an image at the console's res the surface goes thru on its way to and from guest
     /// memory, plus a copy of the scaled image for showing it
@@ -1630,6 +1633,8 @@ pub struct Hardware {
     depth_scale: Option<Compute>,
     /// ZAKURO_DEPTH_GPU=0 goes back to scaling them on the CPU
     depth_on_gpu: bool,
+    /// depth buffers over the same memory hand their rows over on the GPU, ZAKURO_DEPTH_SHARE=0 turns it off
+    pub(super) depth_share: bool,
     depth_times: DepthTimes,
     timing: Option<Timing>,
     barriers: u64,
@@ -1860,6 +1865,7 @@ impl Hardware {
                 depth_blits,
                 depth_scale: None,
                 depth_on_gpu: std::env::var("ZAKURO_DEPTH_GPU").map_or(true, |v| v != "0"),
+                depth_share: std::env::var("ZAKURO_DEPTH_SHARE").map_or(true, |v| v != "0"),
                 depth_times: DepthTimes::default(),
                 // the queue has to count time for timestamps to mean anything
                 timing: (std::env::var_os("ZAKURO_GPU_TIMES").is_some() && timestamps).then(|| Timing {
@@ -2482,6 +2488,7 @@ impl Hardware {
                     write_guarded: None,
                     cleared: None,
                     stale: None,
+                    behind: None,
                     capture: None,
                     native,
                     screen: None,
@@ -2505,16 +2512,24 @@ impl Hardware {
         let others: Vec<usize> = (0..self.surfaces.len())
             .filter(|&i| i != index && self.surfaces[i].dirty_overlaps(from, to))
             .collect();
-        if !others.is_empty() {
-            self.write_back(memory, others)?;
+        // a depth buffer drawn over the same memory w/ another height holds the same rows at the same bytes,
+        // they can go from one image to the other on the GPU w/o a trip thru guest memory, which waits for the GPU
+        let shared = !others.is_empty() && others.iter().all(|&i| self.shares(i, index));
+        if !shared && !others.is_empty() {
+            self.write_back(memory, others.clone())?;
             self.begin()?;
         }
         // into the last lookup's buffer, allocating a surface's worth of bytes for each costs more than reading them
         // compared in place where memory is in one piece, most lookups find nothing changed
         let mut bytes = std::mem::take(&mut self.scratch);
         let whole = 0..size as usize;
-        // bytes a fill wrote can hold what the shadow does and still be newer than the image
-        let stale = self.surfaces[index].stale.is_some();
+        // bytes a fill wrote can hold what the shadow does and still be newer than the image,
+        // and rows handed over have to take memory's again, unless newer ones are about to come back over all of them
+        let behind = self.surfaces[index].behind.is_some_and(|(start, end)| {
+            let back = |&i: &usize| self.surfaces[i].dirty.is_some_and(|(from, to)| from <= start && end <= to);
+            !(shared && others.iter().any(back))
+        });
+        let stale = self.surfaces[index].stale.is_some() || behind;
         // and none at all where nothing wrote over them since memory last held what the shadow does, a frame's buffers are MBs
         let unchanged = !stale && self.surfaces[index].watch.is_some_and(|watch| memory.unchanged(addr, size, watch));
         let same = unchanged
@@ -2539,8 +2554,79 @@ impl Hardware {
             // memory holds what the shadow does now, till something writes over it
             self.surfaces[index].watch = memory.watch(addr, size);
         }
+        if shared {
+            // after the upload, which would put memory's older rows over them
+            for other in others {
+                self.take_rows(memory, other, index)?;
+            }
+        }
         self.surfaces[index].checked = true;
         Ok(index)
+    }
+
+    /// can what one depth buffer drew move to another on the GPU: both over the same memory from the same address,
+    /// w/ rows as wide and laid out the same, so a row of one is that row of the other
+    fn shares(&self, from: usize, to: usize) -> bool {
+        let (a, b) = (&self.surfaces[from], &self.surfaces[to]);
+        self.depth_share
+            && !self.twins
+            && matches!(a.kind, Kind::Depth(_))
+            && (a.addr, a.width, a.kind, a.tiled) == (b.addr, b.width, b.kind, b.tiled)
+            && a.stale.is_none()
+            && a.cleared.is_none()
+            && b.stale.is_none()
+            && b.cleared.is_none()
+            && !a.twinned
+            && !b.twinned
+            && a.dirty.is_some_and(|(_, end)| end <= b.height)
+    }
+
+    /// copies the rows one depth buffer drew into another over the same memory (see shares), which holds them
+    /// from then on: it's the one that writes them back when something needs them in guest memory
+    fn take_rows<M: GpuMemory>(&mut self, memory: &mut M, from: usize, to: usize) -> Result<(), String> {
+        let Some((start, end)) = self.surfaces[from].dirty else { return Ok(()) };
+        self.begin()?;
+        self.end_rendering();
+        self.mark(Work::Copy, false);
+        self.barrier();
+        let (source, target) = (&self.surfaces[from], &self.surfaces[to]);
+        let n = self.scale;
+        // images keep their rows bottom first, so where a row of memory sits depends on the height
+        let y = |height: u32| ((height - end) * n) as i32;
+        let layers = vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+            .layer_count(1);
+        let region = [vk::ImageCopy::default()
+            .src_subresource(layers)
+            .src_offset(vk::Offset3D { x: 0, y: y(source.height), z: 0 })
+            .dst_subresource(layers)
+            .dst_offset(vk::Offset3D { x: 0, y: y(target.height), z: 0 })
+            .extent(vk::Extent3D { width: source.width * n, height: (end - start) * n, depth: 1 })];
+        let images = (source.image.image, target.image.image);
+        // safe bc we're recording, outside rendering, between two images of one format in the general layout
+        // made for transfers, the region lying inside both (shares checks the rows fit the target)
+        unsafe {
+            self.unfenced = true;
+            self.device.cmd_copy_image(self.commands, images.0, vk::ImageLayout::GENERAL, images.1, vk::ImageLayout::GENERAL, &region);
+        }
+        self.uploads = true;
+        self.depth_times.handed_over();
+        let target = &mut self.surfaces[to];
+        target.behind = target.behind.and_then(|behind| without(behind, (start, end)));
+        target.drew((start, end));
+        // the CPU's reads and writes of the rows ask for them, as after a draw
+        target.guard(memory);
+        target.guard_writes(memory);
+        let source = &mut self.surfaces[from];
+        source.dirty = None;
+        source.guarded = None;
+        source.write_guarded = None;
+        // memory never got these rows, the image isn't what it holds there anymore
+        source.behind = Some(source.behind.map_or((start, end), |(from, to)| (from.min(start), to.max(end))));
+        source.checked = false;
+        source.replaced();
+        self.overdrawn(to, (start, end), None);
+        Ok(())
     }
 
     /// the GPU drew rows of a surface that other surfaces over the same memory hold older,
@@ -2740,6 +2826,7 @@ impl Hardware {
         }
         self.uploads = true;
         // what memory holds is the same in between
+        self.surfaces[index].behind = None;
         self.surfaces[index].replaced();
         self.surfaces[index].untwin();
         Ok(())
@@ -3159,6 +3246,7 @@ impl Hardware {
                     self.clear_rows(index, rows, &pixel)?;
                     let surface = &mut self.surfaces[index];
                     surface.keep_rows(rows.0 as usize * row..rows.1 as usize * row, &pixel);
+                    surface.behind = surface.behind.and_then(|behind| without(behind, rows));
                     // memory holds those rows like the image does now, what the GPU drew that hasn't come down is the rest
                     // a buffer of another shape drawn over the filled rows doesn't get this one written back
                     // first, Inazuma Eleven GO draws both screens thru one every frame
@@ -3247,6 +3335,7 @@ impl Hardware {
             // the pixel stands in for the bytes instead of a copy of them, and is all of it in between too
             surface.untwin();
             surface.keep_pixel(&pixel);
+            surface.behind = None;
             surface.dirty = None;
             surface.guarded = None;
             surface.write_guarded = None;
@@ -4273,6 +4362,7 @@ impl Hardware {
             surface.write_guarded = None;
             surface.cleared = None;
             surface.stale = None;
+            surface.behind = None;
             surface.checked = false;
             surface.replaced();
         }
@@ -5935,9 +6025,16 @@ struct DepthTimes {
     convert: std::time::Duration,
     other_reads: u32,
     other_wait: std::time::Duration,
+    /// hand-overs between depth buffers done on the GPU, see Hardware::take_rows
+    shared: u32,
 }
 
 impl DepthTimes {
+    fn handed_over(&mut self) {
+        self.shared += 1;
+        self.report();
+    }
+
     fn uploaded(&mut self, took: std::time::Duration) {
         self.uploads += 1;
         self.upload += took;
@@ -5964,7 +6061,7 @@ impl DepthTimes {
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
         log::debug!(
             target: "zakuro::depth",
-            "depth, last {:.1} s: {} uploads {:.0} ms; {} read-backs, {:.0} ms waiting, {:.0} ms converting; other read-backs: {}, {:.0} ms waiting",
+            "depth, last {:.1} s: {} uploads {:.0} ms; {} read-backs, {:.0} ms waiting, {:.0} ms converting; other read-backs: {}, {:.0} ms waiting; {} handed over on the GPU",
             since.elapsed().as_secs_f64(),
             self.uploads,
             ms(self.upload),
@@ -5973,6 +6070,7 @@ impl DepthTimes {
             ms(self.convert),
             self.other_reads,
             ms(self.other_wait),
+            self.shared,
         );
         *self = DepthTimes { since: Some(std::time::Instant::now()), ..DepthTimes::default() };
     }
@@ -6277,6 +6375,7 @@ mod tests {
                 write_guarded: None,
                 cleared: None,
                 stale: None,
+                behind: None,
                 capture: None,
                 native: None,
                 screen: None,
