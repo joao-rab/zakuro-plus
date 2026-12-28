@@ -541,10 +541,11 @@ fn display_refresh(window: &Window) -> Duration {
         .map_or(FRAME_TIME, |millihertz| Duration::from_nanos(1_000_000_000_000 / millihertz as u64))
 }
 
-/// local: one refresh of the screens as they run now, FRAME_TIME unless the frame rate setting made them refresh faster
-fn frame_time() -> Duration {
-    Duration::from_nanos(zakuro_core::cycles_per_frame() * 1_000_000_000 / zakuro_core::kernel::thread::CPU_CLOCK_HZ)
+/// Duration of one guest vblank interval at the console's clock.
+fn frame_time(system: &System) -> Duration {
+    Duration::from_nanos(system.cycles_per_frame() * 1_000_000_000 / zakuro_core::kernel::thread::CPU_CLOCK_HZ)
 }
+
 #[derive(Default)]
 struct FastForward {
     enabled: bool,
@@ -1832,13 +1833,14 @@ impl App {
             audio.hold();
         }
 
+        let frame_time = self.game.as_ref().map_or(FRAME_TIME, |game| frame_time(&game.system));
         if fast {
             let percent = self.fast_forward.limit(self.settings.fast_forward_percent, self.options.fast_forward);
             // local: a percent of the frame rate the game runs at (75 a second at 200% is 150)
-            let interval = fast_forward_interval(percent, frame_time());
+            let interval = fast_forward_interval(percent, frame_time);
             self.next_frame = (self.next_frame + interval).max(Instant::now() - FRAME_TIME);
         } else {
-            self.next_frame += frame_time();
+            self.next_frame += frame_time;
         }
         // behind the schedule, showing the frame would wait on the display, so it goes unshown, a few at most
         // a presenter that doesn't wait (mailbox mode) shows them all, a game that couldn't keep up showed a fifth of its frames
@@ -1848,11 +1850,11 @@ impl App {
         // local: refreshing faster than the display, the frames between two of its refreshes go unshown, like fast forward's
         // With either kind of VSync, not only a waiting presenter: "latest ready" doesn't count as waiting, but a driver
         // still held every present past the display's rate, and the game w/ it (90 a second ran slow at 75 Hz)
-        let faster = (waits || self.settings.vsync) && frame_time() < self.display_refresh;
+        let faster = (waits || self.settings.vsync) && frame_time < self.display_refresh;
         // One independent presentation deadline per display refresh. Select the
         // emulated frame whose time interval contains that deadline.
         let paced = playing && !fast && faster && self.settings.vsync;
-        let grid = paced.then_some((frame_time(), self.display_refresh));
+        let grid = paced.then_some((frame_time, self.display_refresh));
         if self.pacing_grid != grid {
             self.pacing_grid = grid;
             self.next_shown = Instant::now();
@@ -1909,11 +1911,11 @@ impl App {
                 let Spent { emulating, showing } = std::mem::take(&mut self.spent);
                 // local: w/ a game faster than the display, its real speed goes to the log every 5 seconds
                 static TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if frame_time() < self.display_refresh && TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 9 {
+                if frame_time < self.display_refresh && TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 9 {
                     log::info!(
                         "pacing: {:.1} frames emulated (target {:.1}) and {shown:.1} shown a second, display {:.1} Hz, VSync {}",
                         game.fps,
-                        1.0 / frame_time().as_secs_f64(),
+                        1.0 / frame_time.as_secs_f64(),
                         1.0 / self.display_refresh.as_secs_f64(),
                         match (self.settings.vsync, self.settings.vsync_classic) { (false, _) => "off", (true, true) => "classic", _ => "new" }
                     );
@@ -1941,7 +1943,7 @@ impl App {
         // Allow bounded preparation time when a deadline falls near the
         // beginning of the next frame. Never change the simulation clock.
         let wake = if paced {
-            let period = frame_time();
+            let period = frame_time;
             let lead = Duration::from_millis(6).min(period);
             // A skipped frame also costs CPU time, e.g. two steps in 13.33 ms.
             let steps = self.next_shown.saturating_duration_since(self.next_frame)

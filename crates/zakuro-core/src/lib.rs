@@ -189,6 +189,8 @@ pub struct System {
     pub frames: u64,
     /// the console clock at boot, millis since 1900
     pub(crate) boot_clock: u64,
+    /// Number of guest CPU cycles per vblank for this system.
+    frame_cycles: u64,
     /// cycle the next end of frame work is due at
     next_frame_boundary: u64,
     /// cycle the DSP finishes its next audio frame at
@@ -219,20 +221,9 @@ pub struct System {
 /// a title keeping time by frames drifts ahead of its sound otherwise, rhythm game notes slide off the music over a song
 pub const CYCLES_PER_FRAME: u64 = 4_481_136;
 
-/// local: the screens' refresh in cycles, CYCLES_PER_FRAME unless set_refresh_hz made them refresh more often
-/// (the console's clock stays, so a title sees more refreshes a second, not a faster CPU)
-static REFRESH_CYCLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(CYCLES_PER_FRAME);
-
-/// local: the cycles between two refreshes
-#[inline]
-pub fn cycles_per_frame() -> u64 {
-    REFRESH_CYCLES.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// local: makes the screens refresh hz times a second (60 for the console's own ~59.83), b4 a game starts
-pub fn set_refresh_hz(hz: u32) {
-    let cycles = if hz <= 60 { CYCLES_PER_FRAME } else { (CYCLES_PER_FRAME * 60 / hz as u64).max(1) };
-    REFRESH_CYCLES.store(cycles, std::sync::atomic::Ordering::Relaxed);
+/// Vblank interval at the requested refresh, using the console's clock.
+fn refresh_cycles(hz: u32) -> u64 {
+    if hz <= 60 { CYCLES_PER_FRAME } else { (CYCLES_PER_FRAME * 60 / hz as u64).max(1) }
 }
 
 /// cycles per audio frame, 160 samples of exactly 8192 cycles each (the DSP's 32728 Hz is the cpu clock / 8192)
@@ -258,6 +249,8 @@ pub enum StepOutcome {
 
 impl System {
     pub fn new(config: Config) -> System {
+        let hz = std::env::var("ZAKURO_REFRESH").ok().and_then(|hz| hz.parse().ok()).unwrap_or(60);
+        let frame_cycles = refresh_cycles(hz);
         let boot_clock = config.clock.unwrap_or_else(memory::config::host_clock);
         let idle = idle::IdleLoops::new(config.skip_idle_loops);
         let spin = spin::SpinLoops::new(config.skip_idle_loops);
@@ -297,7 +290,8 @@ impl System {
             history_index: 0,
             frames: 0,
             boot_clock,
-            next_frame_boundary: cycles_per_frame(),
+            frame_cycles,
+            next_frame_boundary: frame_cycles,
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
             next_preempt: PREEMPT_INTERVAL,
             profile: None,
@@ -340,6 +334,11 @@ impl System {
         self.memory.zero_physical(block.addr, PAGE_SIZE);
     }
 
+    /// Number of guest CPU cycles per vblank.
+    pub fn cycles_per_frame(&self) -> u64 {
+        self.frame_cycles
+    }
+
     // the run loop
 
     /// runs one frame of emulation
@@ -359,7 +358,7 @@ impl System {
                 StepOutcome::Faulted => return FrameOutcome::Faulted,
             }
         }
-        self.next_frame_boundary = self.cpu.cycles + cycles_per_frame();
+        self.next_frame_boundary = self.cpu.cycles + self.frame_cycles;
         self.end_frame();
         FrameOutcome::Completed
     }
@@ -375,7 +374,7 @@ impl System {
 
         // fire the end of frame work on time even when a tool is stepping, else a title waiting on vblank never wakes
         if self.cpu.cycles >= self.next_frame_boundary {
-            self.next_frame_boundary = self.cpu.cycles + cycles_per_frame();
+            self.next_frame_boundary = self.cpu.cycles + self.frame_cycles;
             self.end_frame();
         }
         if self.cpu.cycles >= self.next_audio_frame {
@@ -389,7 +388,7 @@ impl System {
 
         if self.kernel.current_thread.is_none() {
             // everything's blocked
-            let mut limit = deadline.unwrap_or(self.cpu.cycles + cycles_per_frame());
+            let mut limit = deadline.unwrap_or(self.cpu.cycles + self.frame_cycles);
             // an audio thread waits on the DSP's interrupt, which only fires at an audio frame boundary, skipping one would lose it
             if self.services.dsp.running {
                 limit = limit.min(self.next_audio_frame);

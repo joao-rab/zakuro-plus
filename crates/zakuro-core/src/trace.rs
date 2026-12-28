@@ -57,9 +57,6 @@ pub fn on() -> bool {
             zakuro_cpu::watch::ON.store(!pcs.is_empty() || writes.is_some() || reads.is_some(), std::sync::atomic::Ordering::Relaxed);
             log::info!("frame trace on");
         }
-        if let Some(hz) = std::env::var("ZAKURO_REFRESH").ok().and_then(|v| v.parse().ok()) {
-            crate::set_refresh_hz(hz);
-        }
         on
     })
 }
