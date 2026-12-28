@@ -430,6 +430,10 @@ pub struct PadButtons {
     pub right: Button,
     pub zl: Button,
     pub zr: Button,
+    /// local: bindings to a controller's own button number, by the console button's name ("Start"), for the
+    /// buttons the system knows no name for (gilrs's Unknown), which a Button can't hold
+    pub raw: std::collections::BTreeMap<String, u32>,
+
 }
 
 impl Default for PadButtons {
@@ -449,6 +453,7 @@ impl Default for PadButtons {
             right: Button::DPadRight,
             zl: Button::LeftTrigger2,
             zr: Button::RightTrigger2,
+            raw: Default::default(),
         }
     }
 }
@@ -474,6 +479,17 @@ impl PadButtons {
         ]
     }
 
+    /// local: the console buttons bound to a controller's own button number, w/ the number
+    pub fn raw_map(&self) -> Vec<(PadState, u32)> {
+        const NAMES: [(&str, PadState); 14] = [
+            ("A", PadState::A), ("B", PadState::B), ("X", PadState::X), ("Y", PadState::Y),
+            ("L", PadState::L), ("R", PadState::R), ("Start", PadState::START), ("Select", PadState::SELECT),
+            ("D-pad up", PadState::UP), ("D-pad down", PadState::DOWN), ("D-pad left", PadState::LEFT),
+            ("D-pad right", PadState::RIGHT), ("ZL", PadState::ZL), ("ZR", PadState::ZR),
+        ];
+        NAMES.iter().filter_map(|(name, button)| Some((*button, *self.raw.get(*name)?))).collect()
+    }
+
     /// each of the console's buttons and the controller button it's on
     pub fn map(&self) -> [(PadState, Button); 14] {
         [
@@ -492,6 +508,175 @@ impl PadButtons {
             (PadState::ZL, self.zl),
             (PadState::ZR, self.zr),
         ]
+    }
+}
+
+/// local: one of the program's shortcuts: a key and a controller combination of one or two buttons, each may be unbound
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shortcut {
+    pub key: Option<KeyCode>,
+    /// held together, the first two pressed; empty is unbound
+    pub pad: Vec<Button>,
+}
+
+impl Default for Shortcut {
+    fn default() -> Self {
+        Shortcut { key: None, pad: Vec::new() }
+    }
+}
+
+impl Shortcut {
+    fn new(key: Option<KeyCode>, pad: &[Button]) -> Shortcut {
+        Shortcut { key, pad: pad.to_vec() }
+    }
+}
+
+/// local: what each shortcut does
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutAction {
+    Menu,
+    SaveState,
+    NextSlot,
+    LoadState,
+    Textures,
+    FastForward,
+    Layout,
+    OtherScreen,
+    TextureDump,
+    Fullscreen,
+    Blow,
+}
+
+impl ShortcutAction {
+    pub const ALL: [ShortcutAction; 11] = [
+        ShortcutAction::Menu,
+        ShortcutAction::SaveState,
+        ShortcutAction::NextSlot,
+        ShortcutAction::LoadState,
+        ShortcutAction::Textures,
+        ShortcutAction::FastForward,
+        ShortcutAction::Layout,
+        ShortcutAction::OtherScreen,
+        ShortcutAction::TextureDump,
+        ShortcutAction::Fullscreen,
+        ShortcutAction::Blow,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ShortcutAction::Menu => "Menu",
+            ShortcutAction::SaveState => "Save state to the slot",
+            ShortcutAction::NextSlot => "Next save slot",
+            ShortcutAction::LoadState => "Load state from the slot",
+            ShortcutAction::Textures => "Custom textures on / off",
+            ShortcutAction::FastForward => "Toggle fast forward",
+            ShortcutAction::Layout => "Next screen layout",
+            ShortcutAction::OtherScreen => "Switch visible screen",
+            ShortcutAction::TextureDump => "Texture dump on / off",
+            ShortcutAction::Fullscreen => "Fullscreen",
+            ShortcutAction::Blow => "Blow into the mic, held",
+        }
+    }
+}
+
+/// local: the program's shortcuts, on the keyboard and on controllers (Settings > Shortcuts); Esc always opens the menu
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shortcuts {
+    pub menu: Shortcut,
+    pub save_state: Shortcut,
+    pub next_slot: Shortcut,
+    pub load_state: Shortcut,
+    pub textures: Shortcut,
+    pub fast_forward: Shortcut,
+    pub layout: Shortcut,
+    pub other_screen: Shortcut,
+    pub texture_dump: Shortcut,
+    pub fullscreen: Shortcut,
+    pub blow: Shortcut,
+}
+
+impl Default for Shortcuts {
+    fn default() -> Self {
+        Shortcuts {
+            menu: Shortcut::new(Some(KeyCode::F1), &[Button::Mode]),
+            save_state: Shortcut::new(Some(KeyCode::F2), &[]),
+            next_slot: Shortcut::new(Some(KeyCode::F3), &[]),
+            load_state: Shortcut::new(Some(KeyCode::F4), &[]),
+            textures: Shortcut::new(Some(KeyCode::F5), &[]),
+            fast_forward: Shortcut::new(Some(KeyCode::Tab), &[Button::RightThumb]),
+            layout: Shortcut::new(Some(KeyCode::F9), &[]),
+            other_screen: Shortcut::default(),
+            texture_dump: Shortcut::new(Some(KeyCode::F10), &[]),
+            fullscreen: Shortcut::new(Some(KeyCode::F11), &[]),
+            blow: Shortcut::new(Some(KeyCode::KeyM), &[]),
+        }
+    }
+}
+
+impl Shortcuts {
+    pub fn get(&self, action: ShortcutAction) -> &Shortcut {
+        match action {
+            ShortcutAction::Menu => &self.menu,
+            ShortcutAction::SaveState => &self.save_state,
+            ShortcutAction::NextSlot => &self.next_slot,
+            ShortcutAction::LoadState => &self.load_state,
+            ShortcutAction::Textures => &self.textures,
+            ShortcutAction::FastForward => &self.fast_forward,
+            ShortcutAction::Layout => &self.layout,
+            ShortcutAction::OtherScreen => &self.other_screen,
+            ShortcutAction::TextureDump => &self.texture_dump,
+            ShortcutAction::Fullscreen => &self.fullscreen,
+            ShortcutAction::Blow => &self.blow,
+        }
+    }
+
+    pub fn get_mut(&mut self, action: ShortcutAction) -> &mut Shortcut {
+        match action {
+            ShortcutAction::Menu => &mut self.menu,
+            ShortcutAction::SaveState => &mut self.save_state,
+            ShortcutAction::NextSlot => &mut self.next_slot,
+            ShortcutAction::LoadState => &mut self.load_state,
+            ShortcutAction::Textures => &mut self.textures,
+            ShortcutAction::FastForward => &mut self.fast_forward,
+            ShortcutAction::Layout => &mut self.layout,
+            ShortcutAction::OtherScreen => &mut self.other_screen,
+            ShortcutAction::TextureDump => &mut self.texture_dump,
+            ShortcutAction::Fullscreen => &mut self.fullscreen,
+            ShortcutAction::Blow => &mut self.blow,
+        }
+    }
+
+    /// the shortcut on a key
+    pub fn for_key(&self, key: KeyCode) -> Option<ShortcutAction> {
+        ShortcutAction::ALL.into_iter().find(|&action| self.get(action).key == Some(key))
+    }
+
+    /// puts a key on a shortcut, taking it off any other that had it
+    pub fn set_key(&mut self, action: ShortcutAction, key: Option<KeyCode>) {
+        if key.is_some() {
+            for other in ShortcutAction::ALL {
+                if self.get(other).key == key {
+                    self.get_mut(other).key = None;
+                }
+            }
+        }
+        self.get_mut(action).key = key;
+    }
+
+    /// puts a controller combination on a shortcut (at most two buttons), taking it off any other that had the same
+    pub fn set_pad(&mut self, action: ShortcutAction, mut pad: Vec<Button>) {
+        pad.truncate(2);
+        if !pad.is_empty() {
+            for other in ShortcutAction::ALL {
+                let theirs = &self.get(other).pad;
+                if theirs.len() == pad.len() && theirs.iter().all(|button| pad.contains(button)) {
+                    self.get_mut(other).pad.clear();
+                }
+            }
+        }
+        self.get_mut(action).pad = pad;
     }
 }
 
@@ -572,6 +757,9 @@ pub struct Settings {
     pub background_opacity: f32,
     pub keys: Keys,
     pub pad: PadButtons,
+    /// local: the program's shortcuts
+    #[serde(deserialize_with = "or_default")]
+    pub shortcuts: Shortcuts,
     /// the enhancements turned on, by name, for each game by its title id
     pub enhancements: std::collections::BTreeMap<String, Vec<String>>,
     /// what each game has of its own, by its title id
@@ -591,6 +779,26 @@ pub struct Settings {
     pub room_address: String,
     pub room_name: String,
     pub room_port: u16,
+    /// local: the window's size, when it's a fixed one rather than the screens times scale
+    pub window_size: Option<(u32, u32)>,
+    /// local: the game opens full screen
+    pub fullscreen: bool,
+    /// local: open the window where it was when the program last closed
+    pub remember_position: bool,
+    /// local: the controller's B confirms in the menus and A cancels
+    pub pad_swap_confirm: bool,
+    /// local: the CPU clock for recompiled code, in percent of the console's
+    pub cpu_clock: u32,
+    /// local: where the window was (its outer top left corner), for remember_position
+    pub window_position: Option<(i32, i32)>,
+    /// Fast-forward cap relative to normal speed. Older settings default to 200%.
+    pub fast_forward_percent: u32,
+    /// local: save each texture the game draws as a PNG (texture-dump\), named like Citra does, to start a pack from
+    pub dump_textures: bool,
+    /// local: how many times their size the dumped textures get saved at
+    pub dump_scale: u32,
+    /// local: the menus' language, by its code (i18n.rs), the system's when empty
+    pub menu_language: String,
 }
 
 impl Default for Settings {
@@ -620,6 +828,7 @@ impl Default for Settings {
             background_opacity: 0.35,
             keys: Keys::default(),
             pad: PadButtons::default(),
+            shortcuts: Shortcuts::default(),
             enhancements: std::collections::BTreeMap::new(),
             per_game: std::collections::BTreeMap::new(),
             camera: CameraSource::Webcam,
@@ -630,6 +839,16 @@ impl Default for Settings {
             room_address: String::new(),
             room_name: String::new(),
             room_port: zakuro_core::room::DEFAULT_PORT,
+            window_size: None,
+            fullscreen: false,
+            remember_position: false,
+            pad_swap_confirm: false,
+            cpu_clock: 100,
+            window_position: None,
+            fast_forward_percent: 200,
+            dump_textures: false,
+            dump_scale: 1,
+            menu_language: String::new(),
         }
     }
 }
@@ -828,5 +1047,23 @@ mod tests {
             layout = layout.next();
         }
         assert_eq!(layout, Screens::Stacked);
+    }
+
+    /// local: a key or a combination put on a shortcut leaves the one that had it; old settings files get the defaults
+    #[test]
+    fn shortcuts_move_and_default() {
+        let mut shortcuts = Shortcuts::default();
+        shortcuts.set_key(ShortcutAction::Layout, Some(KeyCode::F2));
+        assert_eq!(shortcuts.save_state.key, None);
+        assert_eq!(shortcuts.for_key(KeyCode::F2), Some(ShortcutAction::Layout));
+        shortcuts.set_pad(ShortcutAction::SaveState, vec![Button::LeftTrigger2, Button::RightTrigger2, Button::South]);
+        assert_eq!(shortcuts.save_state.pad, vec![Button::LeftTrigger2, Button::RightTrigger2]);
+        shortcuts.set_pad(ShortcutAction::LoadState, vec![Button::RightTrigger2, Button::LeftTrigger2]);
+        assert!(shortcuts.save_state.pad.is_empty(), "the same two buttons in another order are the same combination");
+        let saved = toml::to_string(&Settings { shortcuts: shortcuts.clone(), ..Settings::default() }).unwrap();
+        assert_eq!(toml::from_str::<Settings>(&saved).unwrap().shortcuts, shortcuts);
+        let old: Settings = toml::from_str("volume = 0.5").unwrap();
+        assert_eq!(old.shortcuts, Shortcuts::default());
+        assert_eq!(old.shortcuts.fast_forward.key, Some(KeyCode::Tab));
     }
 }

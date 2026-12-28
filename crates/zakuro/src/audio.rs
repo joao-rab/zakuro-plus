@@ -86,9 +86,12 @@ const HOP: usize = GRAIN / 2;
 const SEARCH: usize = 128;
 /// sound gets at most twice as long
 const MOST_STRETCH: f64 = 2.0;
+/// local: fast forward's sound gets at most this much shorter (faster), past that it'd be a blur anyway
+const MOST_SPEEDUP: f64 = 8.0;
 
 /// time stretching, sound made longer w/o its pitch changing, for when the emulation falls behind and the queue would run dry
 /// overlapping pieces of it go out further apart than they came in, each shifted to line up w/ the one b4, that's WSOLA
+/// local: a factor below 1 makes it shorter the same way (pieces taken further apart than they go out), fast forward's sound
 struct Stretch {
     /// what came in and hasn't gone out yet
     input: Vec<[f32; 2]>,
@@ -124,7 +127,7 @@ impl Stretch {
         self.input.extend_from_slice(samples);
         self.factor += (factor - self.factor) * 0.2;
         // close to not stretching anymore, it stops
-        if factor == 1.0 && self.factor < 1.001 {
+        if factor == 1.0 && (self.factor - 1.0).abs() < 0.001 {
             self.factor = 1.0;
         }
         let mono = |s: [f32; 2]| s[0] + s[1];
@@ -241,19 +244,28 @@ impl Audio {
     }
 
     /// queues what the console played, stretched when the queue runs low so it plays on instead of stopping
-    pub fn push(&self, samples: &[[i16; 2]]) {
+    /// local: and speed times shorter (fast forward), its pitch kept
+    pub fn push(&self, samples: &[[i16; 2]], speed: f64) {
         let scale = self.volume.get() / 32768.0;
         let samples: Vec<[f32; 2]> = samples.iter().map(|s| s.map(|v| v as f32 * scale)).collect();
         let Ok(mut queue) = self.queue.lock() else { return };
-        enqueue(&mut queue, &mut self.stretch.borrow_mut(), &samples);
+        enqueue_at(&mut queue, &mut self.stretch.borrow_mut(), &samples, speed);
     }
 }
 
 /// adds what the console played to the queue, stretched by how far the queue ran down
+#[cfg(test)]
 fn enqueue(queue: &mut Queue, stretch: &mut Stretch, samples: &[[f32; 2]]) {
+    enqueue_at(queue, stretch, samples, 1.0);
+}
+
+/// local: the same, made speed times shorter (fast forward at speed times the game's pace); a fast forward that can't
+/// keep up runs the queue down and the stretch for that takes back some of the speedup, so the sound never runs dry
+fn enqueue_at(queue: &mut Queue, stretch: &mut Stretch, samples: &[[f32; 2]], speed: f64) {
     let short = STRETCH_BELOW.saturating_sub(queue.samples.len()) as f64 / STRETCH_BELOW as f64;
+    let speed = speed.clamp(1.0, MOST_SPEEDUP);
     let mut stretched = Vec::with_capacity(samples.len() * 2);
-    stretch.process(samples, (1.0 + short).min(MOST_STRETCH), &mut stretched);
+    stretch.process(samples, (1.0 + short).min(MOST_STRETCH) / speed, &mut stretched);
     queue.samples.extend(stretched);
     // way ahead after a stall on the output side, it drops the oldest instead of lagging behind the picture
     if queue.samples.len() > TARGET * 4 {
@@ -407,6 +419,63 @@ mod tests {
         // the same number of cycles a second
         let pitch = rises(&out) as f64 / out.len() as f64 * 32728.0;
         assert!((pitch - 440.0).abs() < 10.0, "pitch {pitch}");
+    }
+
+    /// local: fast forward at 2x, the sound comes out half as long at the same pitch
+    #[test]
+    fn sped_up_sound_is_shorter_at_the_same_pitch() {
+        let input = tone(65_456);
+        let mut stretch = Stretch::new();
+        let mut out = Vec::new();
+        for chunk in input.chunks(546) {
+            stretch.process(chunk, 0.5, &mut out);
+        }
+        let ratio = out.len() as f64 / input.len() as f64;
+        assert!(ratio > 0.45 && ratio < 0.56, "sped up to {ratio}");
+        let pitch = rises(&out) as f64 / out.len() as f64 * 32728.0;
+        assert!((pitch - 440.0).abs() < 10.0, "pitch {pitch}");
+    }
+
+    /// local: a fast forward at 2x whose emulation keeps up keeps the queue near its target, w/o running dry
+    #[test]
+    fn fast_forward_sound_keeps_the_queue_going() {
+        let mut queue = queue(TARGET, 32728.0 / 48000.0);
+        let mut stretch = Stretch::new();
+        let tone = tone(40_000);
+        let mut at = 0;
+        // 2x: two frames of the game's sound each 60th of a second of output
+        for _ in 0..600 {
+            for _ in 0..2 {
+                let chunk: Vec<[f32; 2]> = (0..546).map(|i| tone[(at + i) % tone.len()]).collect();
+                at += 546;
+                enqueue_at(&mut queue, &mut stretch, &chunk, 2.0);
+            }
+            for _ in 0..800 {
+                queue.next();
+            }
+        }
+        assert_eq!(queue.underruns, 0);
+        assert!(queue.samples.len() > TARGET / 4 && queue.samples.len() < TARGET * 3, "queue at {}", queue.samples.len());
+    }
+
+    /// local: set to 2x, but the emulation only manages 1.5x: the queue settles lower instead of running dry
+    #[test]
+    fn a_fast_forward_that_cannot_keep_up_does_not_run_dry() {
+        let mut queue = queue(TARGET, 32728.0 / 48000.0);
+        let mut stretch = Stretch::new();
+        let tone = tone(40_000);
+        let mut at = 0;
+        for frame in 0..1200 {
+            for _ in 0..(1 + frame % 2) {
+                let chunk: Vec<[f32; 2]> = (0..546).map(|i| tone[(at + i) % tone.len()]).collect();
+                at += 546;
+                enqueue_at(&mut queue, &mut stretch, &chunk, 2.0);
+            }
+            for _ in 0..800 {
+                queue.next();
+            }
+        }
+        assert_eq!(queue.underruns, 0, "queue at {}", queue.samples.len());
     }
 
     #[test]

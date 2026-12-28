@@ -13,6 +13,7 @@ name = "zakuro"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 zakuro-common.workspace = true
 zakuro-core.workspace = true
 zakuro-fs.workspace = true
@@ -43,6 +44,7 @@ zakuro-fs = { workspace = true, features = ["testing"] }
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-v4l"] }
 
 [target.'cfg(windows)'.dependencies]
+libloading = "0.8.9"
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -4649,6 +4649,7 @@ name = "zakuro"
 version = "0.2.33"
 dependencies = [
  "ab_glyph",
+ "chrono",
  "cpal",
  "egui",
  "egui-winit",
@@ -4658,6 +4659,7 @@ dependencies = [
  "glutin-winit",
  "hidapi",
  "image",
+ "libloading 0.8.9",
  "log",
  "nokhwa",
  "raw-window-handle",

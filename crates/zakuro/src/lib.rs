@@ -5,11 +5,16 @@ mod audio;
 mod camera;
 mod cli;
 mod gamepad;
+#[cfg(windows)]
+mod switch_windows;
 mod gui;
+mod i18n;
 mod input;
 mod library;
+mod look;
 mod menus;
 mod microphone;
+mod padnav;
 mod present;
 mod pro_controller;
 mod recompile;
@@ -77,6 +82,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         }
     };
     let mut settings = Settings::load();
+    i18n::set(&settings.menu_language);
     // the console's own number, made the first time and kept, it tells this one apart from others over local wireless
     if settings.console_id == 0 {
         use std::hash::{BuildHasher, Hasher};
@@ -92,6 +98,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         bring_saves(dir);
     }
 
+    let window_fixed = settings.window_size;
     let mut app = App {
         keyboard: Keyboard::new(settings.keys.clone()),
         gamepads: gamepad::Gamepads::new(settings.pad.clone()),
@@ -129,7 +136,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         shown: 0,
         spent: Spent::default(),
         paused: false,
-        fast_forward_key: false,
+        fast_forward: FastForward::default(),
         fast_forwarding: false,
         focused: true,
         next_shown: Instant::now(),
@@ -144,6 +151,13 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         wireless_reboot: None,
         maximized_before_full_screen: false,
         resize_after_full_screen: false,
+        window_fixed,
+        textures_live: None,
+        held_keys: Default::default(),
+        pad_shortcuts_held: Vec::new(),
+        combo_capture: Vec::new(),
+        nav: Default::default(),
+        nav_waited: false,
     };
 
     if let Some(frames) = app.options.headless {
@@ -215,17 +229,11 @@ fn default_data_dir() -> Option<PathBuf> {
 }
 
 /// how long ago a state was saved, like a person would say it
+/// local: when a state was saved, the date and time on this computer's clock
 fn ago(time: std::time::SystemTime) -> String {
-    let seconds = time.elapsed().map_or(0, |elapsed| elapsed.as_secs());
-    match seconds {
-        0..60 => "saved just now".into(),
-        60..120 => "saved a minute ago".into(),
-        120..3600 => format!("saved {} minutes ago", seconds / 60),
-        3600..7200 => "saved an hour ago".into(),
-        7200..86400 => format!("saved {} hours ago", seconds / 3600),
-        86400..172800 => "saved yesterday".into(),
-        _ => format!("saved {} days ago", seconds / 86400),
-    }
+    // local: in the menus' language, the date the way it's written there
+    let format = if i18n::current() == "ja" { "%Y/%m/%d %H:%M" } else { "%d/%m/%Y %H:%M" };
+    i18n::trf("saved {when}", &[("when", &chrono::DateTime::<chrono::Local>::from(time).format(format).to_string())])
 }
 
 /// saves Zakuro kept in the cwd b4 it had a place for them, copied there the first time, the old ones stay as they were
@@ -356,7 +364,8 @@ struct Running {
     /// played back in place of the keyboard's and the controllers', and the frames run
     replay: Option<zakuro_core::replay::Replay>,
     frame: u64,
-    /// frames run since counting_since, for the frame rate
+    /// local: pictures the game showed since counting_since, for the frame rate
+    /// (a screen refresh w/out a new one doesn't count: at 30 the screens still refresh 60 times a second)
     frames: u32,
     counting_since: Instant,
     fps: f32,
@@ -378,7 +387,7 @@ impl Running {
     }
 
     fn count_frame(&mut self) {
-        self.frames += 1;
+        self.frames += self.system.take_new_picture() as u32;
         let elapsed = self.counting_since.elapsed();
         if elapsed >= Duration::from_millis(500) {
             self.fps = self.frames as f32 / elapsed.as_secs_f32();
@@ -441,11 +450,11 @@ struct App {
     spent: Spent,
     /// stopped w/ F1, w/o the menu
     paused: bool,
-    /// Tab is held down, for fast forward
-    fast_forward_key: bool,
+    /// Session-only toggle shared by Tab and the controller.
+    fast_forward: FastForward,
     /// whether the window is in front, for --focus-pad
     focused: bool,
-    /// the game runs as fast as it can, its sound left out
+    /// fast forward is active during gameplay
     fast_forwarding: bool,
     /// when fast forward shows its next frame, on a grid at the console's frame rate
     next_shown: Instant,
@@ -470,6 +479,19 @@ struct App {
     /// the layout or the scale changed while the window was full screen, which kept its size,
     /// so leaving full screen fits the window to them
     resize_after_full_screen: bool,
+    /// local: the fixed window size last applied (Settings.window_size)
+    window_fixed: Option<(u32, u32)>,
+    /// local: is the running game's texture pack drawn, None till the settings first change it
+    textures_live: Option<bool>,
+    /// local: the keys held down, for the Controls tab's test line
+    held_keys: std::collections::HashSet<KeyCode>,
+    /// local: the menus driven by a controller, and whether a binding was waiting at the last step
+    nav: padnav::PadNav,
+    nav_waited: bool,
+    /// local: the controller shortcuts whose combination was held at the last step, to act on a new press once
+    pad_shortcuts_held: Vec<settings::ShortcutAction>,
+    /// local: a controller combination being taken for a shortcut: the buttons pressed so far, in order
+    combo_capture: Vec<gilrs::Button>,
 }
 
 /// how long each step of the loop took, its mean and its longest
@@ -504,6 +526,78 @@ impl std::fmt::Display for Times {
 /// one 3DS frame, about 16.71 ms
 const FRAME_TIME: Duration =
     Duration::from_nanos(zakuro_core::CYCLES_PER_FRAME * 1_000_000_000 / zakuro_core::kernel::thread::CPU_CLOCK_HZ);
+
+/// local: one refresh of the screens as they run now, FRAME_TIME unless the frame rate setting made them refresh faster
+fn frame_time() -> Duration {
+    Duration::from_nanos(zakuro_core::cycles_per_frame() * 1_000_000_000 / zakuro_core::kernel::thread::CPU_CLOCK_HZ)
+}
+#[derive(Default)]
+struct FastForward {
+    enabled: bool,
+    tab: bool,
+    pad_held: bool,
+}
+
+impl FastForward {
+    fn update(&mut self, playing: bool, pad_allowed: bool, held: bool) -> bool {
+        // Track releases even in menus. Holding the shortcut through Resume must not toggle it.
+        let pressed = held && !self.pad_held;
+        self.pad_held = held;
+        let tab = std::mem::take(&mut self.tab);
+        if playing && (tab || (pad_allowed && pressed)) {
+            self.enabled = !self.enabled;
+        }
+        playing && self.enabled
+    }
+
+    fn limit(&self, percent: u32, cli_multiplier: Option<u32>) -> u64 {
+        cli_multiplier.map_or(u64::from(percent.max(100)), |n| u64::from(n) * 100)
+    }
+}
+
+fn fast_forward_interval(percent: u64, frame: Duration) -> Duration {
+    Duration::from_nanos((frame.as_nanos() * 100 / u128::from(percent.max(100))).max(1) as u64)
+}
+
+#[cfg(test)]
+mod fast_forward_tests {
+    use super::*;
+
+    #[test]
+    fn toggle_is_shared_and_does_not_repeat() {
+        let mut ff = FastForward::default();
+        assert!(!ff.update(true, true, false));
+        ff.tab = true;
+        assert!(ff.update(true, true, false));
+        assert!(ff.update(true, true, false));
+        assert!(!ff.update(true, true, true));
+        assert!(!ff.update(true, true, true));
+        assert!(!ff.update(true, true, false));
+        assert!(ff.update(true, true, true));
+        assert!(!ff.update(false, true, false));
+        assert!(!ff.update(false, true, true));
+        assert!(ff.update(true, true, true));
+        ff.tab = true;
+        assert!(!ff.update(true, true, false));
+        assert!(!ff.update(true, false, true));
+        assert!(!ff.update(true, true, true));
+    }
+
+    #[test]
+    fn percent_defaults_persists_and_supports_fractional_multipliers() {
+        let mut settings: Settings = toml::from_str("fullscreen = false").unwrap();
+        assert_eq!(settings.fast_forward_percent, 200);
+        settings.fast_forward_percent = 175;
+        let saved = toml::to_string(&settings).unwrap();
+        assert_eq!(toml::from_str::<Settings>(&saved).unwrap().fast_forward_percent, 175);
+        assert_eq!(fast_forward_interval(200, FRAME_TIME), FRAME_TIME / 2);
+        assert_eq!(fast_forward_interval(175, FRAME_TIME), FRAME_TIME * 4 / 7);
+        assert_eq!(fast_forward_interval(200, FRAME_TIME * 4 / 5), FRAME_TIME * 2 / 5);
+        assert_eq!(fast_forward_interval(0, FRAME_TIME), FRAME_TIME);
+        assert_eq!(FastForward::default().limit(175, Some(3)), 300);
+    }
+}
+
 /// how far behind the schedule may fall b4 it starts over instead of running fast to catch up, after a pause say
 const CATCH_UP_LIMIT: Duration = Duration::from_millis(200);
 /// frames that may go unshown in a row while catching up
@@ -530,6 +624,15 @@ impl ApplicationHandler for App {
         let mut attributes = Window::default_attributes().with_title("Zakuro").with_inner_size(size);
         if let Some((x, y)) = self.options.at {
             attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
+        } else if let Some((x, y)) = self.settings.window_position.filter(|_| self.settings.remember_position) {
+            // local: where it was, when that's still on one of the screens
+            let on_screen = event_loop.available_monitors().any(|monitor| {
+                let (at, size) = (monitor.position(), monitor.size());
+                (at.x..at.x + size.width as i32).contains(&(x + 40)) && (at.y..at.y + size.height as i32).contains(&(y + 20))
+            });
+            if on_screen {
+                attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
+            }
         }
         let renderer = self.options.renderer.unwrap_or(match self.settings.renderer {
             Renderer::Vulkan => RendererKind::Vulkan,
@@ -555,9 +658,10 @@ impl ApplicationHandler for App {
                 self.gui = Some(Gui::new(&window));
                 self.window = Some(window);
                 self.backend = Some(backend);
-                if self.options.fullscreen {
+                if self.options.fullscreen || self.settings.fullscreen {
                     self.toggle_fullscreen();
                 }
+                self.apply_dump();
                 // the game the command line names starts on the device the presenter may lend the renderer, once there's one
                 self.start();
             }
@@ -570,14 +674,20 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         // Tab is fast forward while a game runs, not a key for moving the UI's focus around
+        // local: the fast forward shortcut's key (Tab by default)
+        let ff_key = self.settings.shortcuts.fast_forward.key;
         let (tab, repeat) = match &event {
-            WindowEvent::KeyboardInput { event, .. } => (event.physical_key == PhysicalKey::Code(KeyCode::Tab), event.repeat),
+            WindowEvent::KeyboardInput { event, .. } => (ff_key.is_some_and(|key| event.physical_key == PhysicalKey::Code(key)), event.repeat),
             _ => (false, false),
         };
         let in_game = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_none())
             && !self.menus.over_game();
         // a Tab held down keeps repeating over a message too
         let withheld = tab && (in_game || (repeat && self.game.is_some()));
+        // local: a key that a binding waits for goes to the binding alone, Enter or Space would click the button again
+        let withheld = withheld
+            || (matches!(event, WindowEvent::KeyboardInput { .. })
+                && (self.menus.rebinding.is_some() || self.menus.rebinding_pad.is_some() || self.menus.rebinding_shortcut.is_some()));
         let consumed = match (&mut self.gui, &self.window) {
             (Some(gui), Some(window)) if !withheld => gui.event(window, &event),
             _ => false,
@@ -588,7 +698,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(true) => self.focused = true,
             WindowEvent::Focused(false) => {
                 self.focused = false;
-                self.fast_forward_key = false;
+                self.fast_forward.tab = false;
                 self.blow(false);
                 self.keyboard.release();
             }
@@ -597,6 +707,8 @@ impl ApplicationHandler for App {
                     backend.resize(size.width, size.height);
                 }
             }
+            WindowEvent::KeyboardInput { ref event, is_synthetic: true, .. }
+                if ff_key.is_some_and(|key| event.physical_key == PhysicalKey::Code(key) && !self.settings.keys.binds(key)) => {}
             WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left {
@@ -616,6 +728,18 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => self.step(event_loop),
             _ => {}
+        }
+    }
+
+    /// local: the window's place, kept for the next start when Display > Remember window position is on
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        let Some(window) = &self.window else { return };
+        if !self.settings.remember_position || window.fullscreen().is_some() || window.is_maximized() {
+            return;
+        }
+        if let Ok(at) = window.outer_position() {
+            self.settings.window_position = Some((at.x, at.y));
+            self.settings.save();
         }
     }
 
@@ -690,6 +814,7 @@ impl App {
     fn play(&mut self, path: &Path) -> Result<(), String> {
         // the old game and what it holds on the GPU go first, its sound too, and the overlay's line about it
         self.game = None;
+        self.apply_dump();
         self.overlay_corner = None;
         if let Some(audio) = &self.audio {
             audio.clear();
@@ -780,7 +905,11 @@ impl App {
         if !notes.is_empty() {
             self.menus.message = Some(notes.join("\n\n"));
         }
+        self.fast_forward = FastForward::default();
         self.game = Some(game);
+        zakuro_core::recompiled::set_clock(self.settings.cpu_clock);
+        self.textures_live = None;
+        self.apply_dump();
         // the new game's cameras see what the settings say, and it plays in the room the player's in
         self.camera = None;
         self.apply_camera();
@@ -799,6 +928,7 @@ impl App {
 
     fn back_to_library(&mut self) {
         self.game = None;
+        self.apply_dump();
         self.overlay_corner = None;
         if let Some(room) = &self.room {
             room.playing("");
@@ -828,8 +958,27 @@ impl App {
     fn key(&mut self, event: KeyEvent, consumed: bool) {
         let pressed = event.state == ElementState::Pressed;
         let PhysicalKey::Code(code) = event.physical_key else { return };
+        if pressed {
+            self.held_keys.insert(code);
+        } else {
+            self.held_keys.remove(&code);
+        }
         // Escape leaves a controller binding waiting for a button as it was
         if pressed && code == KeyCode::Escape && self.menus.rebinding_pad.take().is_some() {
+            return;
+        }
+        // local: a shortcut waiting for a key takes it, or for a controller combination; Escape leaves it as it was
+        if let (true, Some((index, pad))) = (pressed, self.menus.rebinding_shortcut) {
+            if pad && code != KeyCode::Escape {
+                return;
+            }
+            self.menus.rebinding_shortcut = None;
+            self.combo_capture.clear();
+            if code != KeyCode::Escape {
+                let action = settings::ShortcutAction::ALL[index];
+                self.settings.shortcuts.set_key(action, Some(code));
+                self.apply_settings();
+            }
             return;
         }
         // a binding waiting for a key takes it, Escape leaves it as it was
@@ -843,35 +992,46 @@ impl App {
             }
             return;
         }
-        if code == KeyCode::Tab && !event.repeat && !self.settings.keys.binds(KeyCode::Tab) {
-            // fast forward while it's held
-            self.fast_forward_key = pressed && self.game.is_some();
+        let shortcut = self.settings.shortcuts.for_key(code);
+        if shortcut == Some(settings::ShortcutAction::FastForward) && pressed && !event.repeat && !self.settings.keys.binds(code)
+            && !self.menus.over_game() && !self.menus.cheats_open && !self.paused
+            && self.game.as_ref().is_some_and(|g| g.system.keyboard_request().is_none())
+        {
+            self.fast_forward.tab = !self.fast_forward.tab;
         }
         if pressed && !event.repeat {
             match code {
                 KeyCode::Escape if self.game.is_some() => {
-                    self.menus.menu_open = !self.menus.menu_open;
+                    // local: Esc closes the settings or the cheats first, back to the menu
+                    if self.menus.settings_open || self.menus.cheats_open {
+                        self.menus.settings_open = false;
+                        self.menus.cheats_open = false;
+                        self.menus.rebinding = None;
+                        self.menus.rebinding_pad = None;
+                        self.menus.rebinding_shortcut = None;
+                    } else {
+                        self.menus.menu_open = !self.menus.menu_open;
+                    }
                     self.keyboard.release();
                     return;
                 }
-                KeyCode::F1 => {
-                    self.paused = !self.paused;
-                    log::info!("{}", if self.paused { "paused" } else { "resumed" });
-                }
-                KeyCode::F9 => self.set_layout(self.active.layout.next()),
-                KeyCode::F10 if self.active.layout.other_screen() != self.active.layout => self.set_layout(self.active.layout.other_screen()),
-                KeyCode::F11 => self.toggle_fullscreen(),
-                KeyCode::F5 if self.game.is_some() => self.save_state(),
-                KeyCode::F8 if self.game.is_some() => self.load_state(),
                 _ => {}
             }
+            // local: the shortcuts (Settings > Shortcuts), F1 to F11 by default
+            if let Some(action) = shortcut {
+                if self.run_shortcut(action) {
+                    return;
+                }
+            }
         }
-        let to_game = self.game.is_some()
+        // local: w/ no menu over the game nothing of the UI takes keys, so a widget the mouse last clicked
+        // can't keep Enter (Start) or Backspace (Select) from the game
+        let to_game = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_none())
             && !self.menus.over_game()
-            && !consumed
-            && !self.gui.as_ref().is_some_and(Gui::wants_keyboard);
+            && !self.menus.cheats_open;
+        let _ = consumed;
         // blowing into the mic while M is held
-        if code == KeyCode::KeyM && !event.repeat && !self.settings.keys.binds(KeyCode::KeyM) && (to_game || !pressed) {
+        if shortcut == Some(settings::ShortcutAction::Blow) && !event.repeat && !self.settings.keys.binds(code) && (to_game || !pressed) {
             self.blow(pressed);
         }
         // letting go always gets thru, so no button stays held
@@ -882,17 +1042,195 @@ impl App {
 
     /// takes in the controllers' buttons, a binding waiting for one takes it, and Home opens and closes the menu over the game
     fn poll_gamepads(&mut self) {
-        for button in self.gamepads.poll() {
+        for (button, number) in self.gamepads.poll() {
             if let Some(index) = self.menus.rebinding_pad.take() {
-                if let Some((_, bound)) = self.settings.pad.all_mut().into_iter().nth(index) {
+                let pad = &mut self.settings.pad;
+                let mut named = None;
+                if let Some((name, bound)) = pad.all_mut().into_iter().nth(index) {
                     *bound = button;
+                    named = Some(name);
+                }
+                if let Some(name) = named {
+                    // local: a button the system has no name for is kept by its number
+                    match number {
+                        Some(number) => pad.raw.insert(name.to_owned(), number),
+                        None => pad.raw.remove(name),
+                    };
+                    let shown = number.map_or_else(|| gamepad::button_name(button).to_owned(), |number| i18n::trf("Button {n}", &[("n", &number.to_string())]));
+                    self.menus.toast = Some((i18n::trf("{name} set to {shown}", &[("name", i18n::tr(name)), ("shown", &shown)]), Instant::now()));
                 }
                 self.apply_settings();
-            } else if button == gilrs::Button::Mode && self.game.is_some() {
-                self.menus.menu_open = !self.menus.menu_open;
-                self.keyboard.release();
             }
         }
+        self.pad_shortcuts();
+        self.menu_navigation();
+    }
+
+    /// local: the menus by controller, see padnav
+    fn menu_navigation(&mut self) {
+        use padnav::Press;
+        let state = self.gamepads.apply(Default::default());
+        let held = padnav::held(&state);
+        // (a press that a waiting binding took is not the menu's too)
+        let waiting = self.menus.rebinding_pad.is_some() || self.menus.rebinding_shortcut.is_some() || self.menus.rebinding.is_some();
+        let waited = std::mem::replace(&mut self.nav_waited, waiting);
+        let mut presses = self.nav.step(held, Instant::now());
+        if self.settings.pad_swap_confirm {
+            presses.iter_mut().for_each(|press| *press = press.swapped());
+        }
+        let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
+        if !(self.menus.takes_pad() || typing || self.game.is_none()) {
+            return;
+        }
+        self.nav.keep(state.buttons);
+        if waiting || waited || (self.options.focus_pad && !self.focused) {
+            return;
+        }
+        let Some(gui) = &mut self.gui else { return };
+        for press in presses {
+            match press {
+                Press::Up => gui.pad_key(egui::Key::ArrowUp),
+                Press::Down => gui.pad_key(egui::Key::ArrowDown),
+                Press::Left => gui.pad_key(egui::Key::ArrowLeft),
+                Press::Right => gui.pad_key(egui::Key::ArrowRight),
+                Press::Confirm => gui.pad_key(egui::Key::Enter),
+                // an open list closes first
+                Press::Back if egui::Popup::is_any_open(&gui.ctx) => egui::Popup::close_all(&gui.ctx),
+                Press::Back => self.menus.back(),
+                Press::PreviousTab | Press::NextTab if self.menus.settings_open => {
+                    let step = if press == Press::NextTab { 1 } else { menus::SETTINGS_TABS - 1 };
+                    self.menus.tab = (self.menus.tab + step) % menus::SETTINGS_TABS;
+                    egui::Popup::close_all(&gui.ctx);
+                    gui.ctx.memory_mut(|memory| {
+                        if let Some(id) = memory.focused() {
+                            memory.surrender_focus(id);
+                        }
+                    });
+                }
+                Press::PreviousTab | Press::NextTab => {}
+            }
+        }
+    }
+
+    /// local: the controller shortcuts: each acts once when its whole combination (one or two buttons) comes to be held,
+    /// fast forward and blowing too, see step; a combination being taken for a shortcut gets the buttons instead
+    fn pad_shortcuts(&mut self) {
+        use settings::ShortcutAction;
+        let held = self.gamepads.held();
+        if let Some((index, true)) = self.menus.rebinding_shortcut {
+            // the buttons in the order they were pressed, taken once all are let go, at most two
+            for &button in &held {
+                if !self.combo_capture.contains(&button) {
+                    self.combo_capture.push(button);
+                }
+            }
+            if held.is_empty() && !self.combo_capture.is_empty() {
+                let combo: Vec<gilrs::Button> = std::mem::take(&mut self.combo_capture).into_iter().take(2).collect();
+                self.menus.rebinding_shortcut = None;
+                let action = ShortcutAction::ALL[index];
+                self.menus.toast = Some((i18n::trf("{name} set to {shown}", &[("name", i18n::tr(action.name())), ("shown", &gamepad::combo_name(&combo))]), Instant::now()));
+                self.settings.shortcuts.set_pad(action, combo);
+                self.apply_settings();
+            }
+            self.pad_shortcuts_held = ShortcutAction::ALL.to_vec();
+            self.gamepads.suppress(Vec::new());
+            return;
+        }
+        let shortcuts = self.settings.shortcuts.clone();
+        let now: Vec<ShortcutAction> = ShortcutAction::ALL
+            .into_iter()
+            .filter(|&action| {
+                let pad = &shortcuts.get(action).pad;
+                !pad.is_empty() && pad.iter().all(|button| held.contains(button))
+            })
+            .collect();
+        // a two button combination wins over a shortcut on one of its buttons
+        let now: Vec<ShortcutAction> = now
+            .iter()
+            .copied()
+            .filter(|&action| {
+                let pad = &shortcuts.get(action).pad;
+                pad.len() == 2 || !now.iter().any(|&other| shortcuts.get(other).pad.len() == 2 && shortcuts.get(other).pad.contains(&pad[0]))
+            })
+            .collect();
+        // the buttons of a combination held go to it, not to the game
+        let suppressed: Vec<gilrs::Button> = now.iter().flat_map(|&action| shortcuts.get(action).pad.clone()).collect();
+        self.gamepads.suppress(suppressed);
+        let new: Vec<ShortcutAction> = now.iter().copied().filter(|action| !self.pad_shortcuts_held.contains(action)).collect();
+        // blowing while the combination's held, letting go stops it (the key's own blowing is left alone)
+        let blowing = now.contains(&ShortcutAction::Blow);
+        if blowing != self.pad_shortcuts_held.contains(&ShortcutAction::Blow) {
+            self.blow(blowing && self.game.is_some());
+        }
+        self.pad_shortcuts_held = now;
+        for action in new {
+            if !matches!(action, ShortcutAction::FastForward | ShortcutAction::Blow) {
+                self.run_shortcut(action);
+            }
+        }
+    }
+
+    /// local: does what a shortcut is for, the keyboard's or a controller's; true when the key goes no further
+    fn run_shortcut(&mut self, action: settings::ShortcutAction) -> bool {
+        use settings::ShortcutAction;
+        match action {
+            ShortcutAction::Menu if self.game.is_some() => {
+                if self.menus.settings_open || self.menus.cheats_open {
+                    self.menus.settings_open = false;
+                    self.menus.cheats_open = false;
+                    self.menus.rebinding = None;
+                    self.menus.rebinding_pad = None;
+                    self.menus.rebinding_shortcut = None;
+                } else {
+                    self.menus.menu_open = !self.menus.menu_open;
+                }
+                self.keyboard.release();
+                return true;
+            }
+            ShortcutAction::SaveState if self.game.is_some() => self.save_state(),
+            ShortcutAction::NextSlot if self.game.is_some() => {
+                self.menus.slot = self.menus.slot % 9 + 1;
+                let when = self.state_path(self.menus.slot).and_then(|path| std::fs::metadata(path).ok()?.modified().ok()).map(ago);
+                let when = when.unwrap_or_else(|| i18n::tr("empty").to_owned());
+                self.menus.toast = Some((i18n::trf("Save slot {n}  ·  {when}", &[("n", &self.menus.slot.to_string()), ("when", &when)]), Instant::now()));
+            }
+            ShortcutAction::LoadState if self.game.is_some() => self.load_state(),
+            ShortcutAction::Textures if self.game.is_some() => {
+                let requested = !self.active.texture_packs;
+                let own = self.program_id().and_then(|id| self.settings.per_game.get_mut(&settings::game_key(id)));
+                match own.filter(|own| own.texture_packs.is_some()) {
+                    Some(own) => own.texture_packs = Some(requested),
+                    None => self.settings.texture_packs = requested,
+                }
+                self.apply_settings();
+                let shown = self.textures_live == Some(true);
+                let draws_on_gpu = self.game.as_ref().is_some_and(|game| game.system.gpu.draws_on_gpu());
+                let text = match (requested, shown) {
+                    (false, _) => "Custom textures off",
+                    (true, true) => "Custom textures on",
+                    (true, false) if !draws_on_gpu => "Custom textures need the 3D drawn on the GPU",
+                    (true, false) => "Custom textures on, but there is no pack in the textures folder",
+                };
+                self.menus.toast = Some((i18n::tr(text).to_owned(), Instant::now()));
+            }
+            ShortcutAction::Layout => self.set_layout(self.active.layout.next()),
+            ShortcutAction::OtherScreen => {
+                let other = self.active.layout.other_screen();
+                if other != self.active.layout {
+                    self.set_layout(other);
+                }
+            }
+            // local: saving the game's textures, on and off while playing
+            ShortcutAction::TextureDump if self.game.is_some() => {
+                self.settings.dump_textures = !self.settings.dump_textures;
+                self.apply_settings();
+                let text = if self.settings.dump_textures { "Texture dump on" } else { "Texture dump off" };
+                self.menus.toast = Some((i18n::tr(text).to_owned(), Instant::now()));
+            }
+            ShortcutAction::Fullscreen => self.toggle_fullscreen(),
+            _ => {}
+        }
+        false
     }
 
     /// is the pointer busy w/ something other than the game
@@ -951,6 +1289,11 @@ impl App {
                 self.resize_after_full_screen = false;
             }
             window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
+            // local: F11 and the menu's Fullscreen keep the settings' Window size in step
+            if self.settings.fullscreen == full {
+                self.settings.fullscreen = !full;
+                self.settings.save();
+            }
             // the layout may have changed meanwhile, full screen kept the window's size thru it
             // a window maximized b4 comes back maximized, resizing it would take it out of that
             if full && self.resize_after_full_screen && !self.maximized_before_full_screen {
@@ -969,7 +1312,10 @@ impl App {
     fn apply_settings(&mut self) {
         self.settings.save();
         self.active = self.settings.for_game(self.program_id());
+        zakuro_core::recompiled::set_clock(self.settings.cpu_clock);
         if let Some(game) = &mut self.game {
+            // local: the internal resolution changes right away, no reset
+            game.system.set_resolution(self.active.resolution);
             if game.system.gpu.interpolates() != self.active.frame_interpolation {
                 let on = game.system.set_interpolation(self.active.frame_interpolation);
                 log::info!("frame interpolation {}", if on { "on" } else { "off" });
@@ -986,6 +1332,67 @@ impl App {
         self.gamepads.set_buttons(self.settings.pad.clone());
         self.apply_volume();
         self.apply_layout();
+        self.apply_window();
+        self.apply_dump();
+        self.apply_textures();
+    }
+
+    /// local: the running game's texture pack on or off, read again from its folder, as the settings say
+    fn apply_textures(&mut self) {
+        let program_id = self.program_id();
+        let Some(game) = &mut self.game else { return };
+        if !game.system.gpu.draws_on_gpu() {
+            self.textures_live = Some(false);
+            return;
+        }
+        let wanted = self.active.texture_packs;
+        if self.textures_live == Some(wanted) {
+            return;
+        }
+        let pack = if wanted {
+            self.data_dir.as_ref().zip(program_id)
+                .map(|(dir, id)| zakuro_core::mods::textures(dir, id))
+                .and_then(|dir| zakuro_gpu::pack::Pack::open(&dir))
+                .map(std::sync::Arc::new)
+        } else {
+            None
+        };
+        let shown = game.system.gpu.set_texture_pack(pack);
+        log::info!("texture pack {}", if shown { "on" } else { "off" });
+        self.textures_live = Some(shown);
+    }
+
+    /// local: full screen and a fixed window size, as the settings' Window size says
+    fn apply_window(&mut self) {
+        let Some(full) = self.window.as_ref().map(|window| window.fullscreen().is_some()) else { return };
+        if self.settings.fullscreen != full {
+            self.toggle_fullscreen();
+        }
+        if self.settings.window_size != self.window_fixed {
+            self.window_fixed = self.settings.window_size;
+            match &self.window {
+                Some(window) if window.fullscreen().is_some() => self.resize_after_full_screen = true,
+                Some(window) => {
+                    if window.is_maximized() {
+                        window.set_maximized(false);
+                    }
+                    let _ = window.request_inner_size(self.window_size());
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// the running game's texture dump directory
+    fn dump_folder(&self) -> Option<PathBuf> {
+        let data_dir = self.data_dir.as_ref()?;
+        Some(data_dir.join("dump").join(format!("{:016X}", self.program_id()?)))
+    }
+
+    /// local: texture dumping on or off, as the settings' Dump textures says
+    fn apply_dump(&mut self) {
+        let folder = self.dump_folder().filter(|_| self.settings.dump_textures);
+        zakuro_gpu::pack::set_dump(folder, self.settings.dump_scale);
     }
 
     /// gives the running game's cameras what the settings say they see, when it isn't what they have
@@ -1066,6 +1473,9 @@ impl App {
 
     /// the window size that fits the screens at the chosen scale
     fn window_size(&self) -> winit::dpi::Size {
+        if let Some((width, height)) = self.window_fixed {
+            return winit::dpi::PhysicalSize::new(width.max(320), height.max(240)).into();
+        }
         let (width, height) = self.layout.screens().size(self.top_shape.width());
         let (width, height) = match self.orientation.screen_orientation().is_portrait() {
             true => (height, width),
@@ -1269,7 +1679,7 @@ impl App {
             Action::CopyReport => {
                 if let (Some(game), Some(gui)) = (&self.game, &self.gui) {
                     gui.ctx.copy_text(report::text(&game.name, &game.system));
-                    self.menus.message = Some("The game's details and the end of the log are copied. Paste them in your report and fill in what happens.".into());
+                    self.menus.message = Some(i18n::tr("The details and the end of the log are copied. Paste them in your report and say what happens.").to_owned());
                 }
             }
             Action::Cheat(index, on) => {
@@ -1321,6 +1731,24 @@ impl App {
                     }
                 }
             }
+            Action::TexturesFolder => {
+                let folder = self.data_dir.as_ref().zip(self.program_id())
+                    .map(|(dir, id)| zakuro_core::mods::textures(dir, id));
+                if let Some(folder) = folder {
+                    match std::fs::create_dir_all(&folder) {
+                        Ok(()) => show_folder(&folder),
+                        Err(error) => self.menus.message = Some(format!("The textures folder can't be made: {error}")),
+                    }
+                }
+            }
+            Action::DumpFolder => {
+                if let Some(folder) = self.dump_folder() {
+                    match std::fs::create_dir_all(&folder) {
+                        Ok(()) => show_folder(&folder),
+                        Err(error) => self.menus.message = Some(format!("The dump folder can't be made: {error}")),
+                    }
+                }
+            }
             Action::Quit => event_loop.exit(),
             Action::Settings => self.apply_settings(),
             Action::Keyboard(text, button) => {
@@ -1353,24 +1781,16 @@ impl App {
         // a game waiting on its keyboard waits for the user, not running
         let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
         let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing;
-        // Tab or a controller's right trigger, or the right stick's click while ZR has the trigger, whichever no console button is on
-        let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
-        let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
+        // local: the fast forward shortcut's controller combination (Settings > Shortcuts, R3 by default)
         let pad = self.focused || !self.options.focus_pad;
-        let fast = playing && (self.fast_forward_key || (pad && trigger.is_some_and(|trigger| self.gamepads.holding(trigger))));
-        if fast {
-            // the output waits out fast forward instead of running dry
-            if let Some(audio) = &self.audio {
-                audio.hold();
-            }
-        }
+        let held = self.pad_shortcuts_held.contains(&settings::ShortcutAction::FastForward) && self.menus.rebinding_shortcut.is_none();
+        let fast = self.fast_forward.update(playing && !self.menus.cheats_open, pad, held);
         if fast != self.fast_forwarding {
             self.fast_forwarding = fast;
+            // local: the first fast forwarded frame shows right away
+            self.next_shown = Instant::now();
             if !fast {
-                // back at the console's pace, w/ no sound piled up
-                if let Some(audio) = &self.audio {
-                    audio.clear();
-                }
+                // back at the console's pace; the sound goes on, its speed easing back to the game's
                 self.next_frame = Instant::now();
             }
         }
@@ -1383,14 +1803,13 @@ impl App {
             audio.hold();
         }
 
-        self.next_frame += FRAME_TIME;
         if fast {
-            self.next_frame = match self.options.fast_forward {
-                // n frames in one frame's time, never more than a frame behind
-                Some(times) => (self.next_frame - FRAME_TIME + FRAME_TIME / times).max(Instant::now() - FRAME_TIME),
-                // nothing to wait for
-                None => Instant::now(),
-            };
+            let percent = self.fast_forward.limit(self.settings.fast_forward_percent, self.options.fast_forward);
+            // local: a percent of the frame rate the game runs at (75 a second at 200% is 150)
+            let interval = fast_forward_interval(percent, frame_time());
+            self.next_frame = (self.next_frame + interval).max(Instant::now() - FRAME_TIME);
+        } else {
+            self.next_frame += frame_time();
         }
         // behind the schedule, showing the frame would wait on the display, so it goes unshown, a few at most
         // a presenter that doesn't wait (mailbox mode) shows them all, a game that couldn't keep up showed a fifth of its frames
@@ -1405,7 +1824,8 @@ impl App {
             let start = Instant::now();
             self.present(event_loop);
             // the next one a frame later, or right away after falling behind, at the console's rate on average
-            self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
+            let now = Instant::now();
+            self.next_shown = (self.next_shown + FRAME_TIME).clamp(now - FRAME_TIME, now + FRAME_TIME);
             self.spent.showing.add(start.elapsed());
             self.shown += 1;
         }
@@ -1448,7 +1868,7 @@ impl App {
             Some(replay) => replay.input(game.frame),
             // with --focus-pad, a window in front of the game keeps the controller
             None if self.options.focus_pad && !self.focused => self.keyboard.state(),
-            None => self.gamepads.apply(self.keyboard.state()),
+            None => self.nav.for_game(self.gamepads.apply(self.keyboard.state())),
         };
         game.frame += 1;
         if let Some(recorder) = &mut game.recorder {
@@ -1467,9 +1887,14 @@ impl App {
         }
         game.count_frame();
         let sound = game.system.take_audio();
-        // fast forward plays no sound, there's too much of it too soon
-        if let (Some(audio), false) = (&self.audio, self.fast_forwarding) {
-            audio.push(&sound);
+        // local: fast forward plays its sound sped up as much as the game is (2x at 200%), at the same pitch
+        let speed = if self.fast_forwarding {
+            self.fast_forward.limit(self.settings.fast_forward_percent, self.options.fast_forward) as f64 / 100.0
+        } else {
+            1.0
+        };
+        if let Some(audio) = &self.audio {
+            audio.push(&sound, speed);
         }
         match outcome {
             FrameOutcome::Completed => {}
@@ -1623,9 +2048,9 @@ impl App {
         match saved {
             Ok(()) => {
                 log::info!("saved the state to {} in {:?}", path.display(), started.elapsed());
-                self.menus.toast = Some((format!("Saved to slot {slot}"), Instant::now()));
+                self.menus.toast = Some((i18n::trf("Saved to slot {n}", &[("n", &slot.to_string())]), Instant::now()));
             }
-            Err(error) => self.menus.message = Some(format!("The state could not be saved, {error}")),
+            Err(error) => self.menus.toast = Some((i18n::trf("The state could not be saved, {error}", &[("error", &error.to_string())]), Instant::now())),
         }
         // the time it took isn't the game's to make up
         self.next_frame = Instant::now();
@@ -1638,14 +2063,14 @@ impl App {
         let Some(game) = &mut self.game else { return };
         let loaded = std::fs::read(&path)
             .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => format!("Slot {slot} has no state saved."),
+                std::io::ErrorKind::NotFound => format!("Slot {slot} is empty"),
                 _ => format!("The state could not be read, {error}"),
             })
             .and_then(|bytes| game.system.load_state(&bytes).map_err(|error| format!("The state could not be loaded, {error}.")));
         match loaded {
             Ok(()) => {
                 log::info!("loaded the state from {}", path.display());
-                self.menus.toast = Some((format!("Loaded slot {slot}"), Instant::now()));
+                self.menus.toast = Some((i18n::trf("Loaded slot {n}", &[("n", &slot.to_string())]), Instant::now()));
                 self.menus.menu_open = false;
                 // the overlay's line was about the memory b4, the next frame gives the one about the state
                 self.overlay_corner = None;
@@ -1653,7 +2078,8 @@ impl App {
                     audio.clear();
                 }
             }
-            Err(error) => self.menus.message = Some(error),
+            // local: a toast like the others, not a box to close
+            Err(error) => self.menus.toast = Some((error.trim_end_matches('.').to_owned(), Instant::now())),
         }
         self.next_frame = Instant::now();
     }
@@ -1674,6 +2100,27 @@ impl App {
 
     /// the menus, and the actions they asked for, done
     fn interface(&mut self, event_loop: &ActiveEventLoop) -> Overlay {
+        // local: the pause menu lists the shortcuts as they're set
+        self.menus.shortcuts = self.settings.shortcuts.clone();
+        // local: what the keyboard and the controllers hold, for the Controls tab
+        if self.menus.settings_open {
+            let mut names: Vec<&str> = Vec::new();
+            let mut keys = self.settings.keys.clone();
+            for (name, key) in keys.all_mut() {
+                if self.held_keys.contains(key) && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            let pad = self.gamepads.apply(Default::default()).buttons;
+            let mut buttons = self.settings.pad.clone();
+            for (name, _) in buttons.all_mut() {
+                let bit = buttons_bit(name);
+                if bit.is_some_and(|bit| pad.contains(bit)) && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            self.menus.input_now = names.join(", ");
+        }
         // when the chosen slot was saved to, while the menu shows it
         let saved = self
             .menus
@@ -1686,7 +2133,7 @@ impl App {
         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
         let show_fps = self.settings.show_fps;
         let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
-        let fast = self.fast_forwarding;
+        let fast = self.fast_forwarding.then(|| self.fast_forward.limit(self.settings.fast_forward_percent, self.options.fast_forward));
         let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
         let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
             let members = connection.members();
@@ -1847,4 +2294,26 @@ mod tests {
         assert!(!skips_showing(true, false, true, 0), "on time");
         assert!(!skips_showing(false, true, true, 0), "paused");
     }
+}
+
+/// local: the console button a binding's name stands for
+fn buttons_bit(name: &str) -> Option<zakuro_core::services::hid::PadState> {
+    use zakuro_core::services::hid::PadState;
+    Some(match name {
+        "A" => PadState::A,
+        "B" => PadState::B,
+        "X" => PadState::X,
+        "Y" => PadState::Y,
+        "L" => PadState::L,
+        "R" => PadState::R,
+        "Start" => PadState::START,
+        "Select" => PadState::SELECT,
+        "D-pad up" => PadState::UP,
+        "D-pad down" => PadState::DOWN,
+        "D-pad left" => PadState::LEFT,
+        "D-pad right" => PadState::RIGHT,
+        "ZL" => PadState::ZL,
+        "ZR" => PadState::ZR,
+        _ => return None,
+    })
 }
