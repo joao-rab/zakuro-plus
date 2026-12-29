@@ -70,8 +70,17 @@ pub enum Action {
     DumpFolder,
 }
 
+pub struct CheatView {
+    pub index: usize,
+    pub name: String,
+    pub enabled: bool,
+    pub notes: String,
+    pub builtin: bool,
+}
+
 #[derive(Default)]
 pub struct Menus {
+    pub active_game: Option<(u64, Option<&'static zakuro_core::game_profile::Profile>)>,
     /// the menu over a running game
     pub menu_open: bool,
     /// the cheats window, and the cheat being written in it
@@ -557,7 +566,7 @@ impl Menus {
                     if look::wide(ui, "Show the camera a picture", look::Kind::Plain) {
                         actions.push(Action::ChooseCameraPicture);
                     }
-                    if look::wide(ui, "Back to the library", look::Kind::Plain) {
+                    if !zakuro_core::game_layout() && look::wide(ui, "Back to the library", look::Kind::Plain) {
                         actions.push(Action::Library);
                     }
                     if look::wide(ui, "Quit", look::Kind::Danger) {
@@ -610,7 +619,7 @@ impl Menus {
     }
 
     /// the cheats window over a game, when open, its cheats by name, if each is on, and their notes
-    pub fn cheats(&mut self, ctx: &egui::Context, cheats: &[(String, bool, String, bool)]) -> Vec<Action> {
+    pub fn cheats(&mut self, ctx: &egui::Context, cheats: &[CheatView]) -> Vec<Action> {
         let mut actions = Vec::new();
         let mut open = self.cheats_open;
         let screen = ctx.content_rect();
@@ -631,22 +640,21 @@ impl Menus {
                 }
             };
             // Zakuro's own, tested on this build of the game
-            let listed = |cheat: &(String, bool, String, bool)| cheat.3;
-            if cheats.iter().any(listed) {
+            if cheats.iter().any(|cheat| cheat.builtin) {
                 ui.label(RichText::new(tr("Enhancements")).strong());
-                for (index, (name, enabled, notes, _)) in cheats.iter().enumerate().filter(|(_, cheat)| listed(cheat)) {
-                    checkbox(ui, index, name, *enabled, "");
+                for cheat in cheats.iter().filter(|cheat| cheat.builtin) {
+                    checkbox(ui, cheat.index, &cheat.name, cheat.enabled, "");
                     // what it does to the game and who made it, in sight b4 it gets turned on
-                    ui.indent(index, |ui| ui.label(RichText::new(notes).weak().small()));
+                    ui.indent(cheat.index, |ui| ui.label(RichText::new(&cheat.notes).weak().small()));
                 }
                 ui.separator();
             }
-            if !cheats.iter().any(|cheat| !cheat.3) {
+            if !cheats.iter().any(|cheat| !cheat.builtin) {
                 ui.label(RichText::new(tr("No cheats yet. Add one below, or put the cheat file Citra or Azahar has for this game in the cheats folder.")).weak());
             }
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                for (index, (name, enabled, notes, _)) in cheats.iter().enumerate().filter(|(_, cheat)| !cheat.3) {
-                    checkbox(ui, index, name, *enabled, notes);
+                for cheat in cheats.iter().filter(|cheat| !cheat.builtin) {
+                    checkbox(ui, cheat.index, &cheat.name, cheat.enabled, &cheat.notes);
                 }
             });
             ui.separator();
@@ -959,6 +967,18 @@ impl Menus {
                 ui.add(egui::DragValue::new(&mut self.custom.0).range(320..=7680).speed(4.0));
             });
         }
+        if let Some((id, Some(profile))) = self.active_game {
+            let previous = settings.frame_rate_for(id, profile);
+            let mut wanted = previous;
+            let labels: Vec<_> = profile.rates.iter().map(|rate| (rate.fps, rate.fps.to_string())).collect();
+            let options: Vec<_> = labels.iter().map(|(fps, label)| (*fps, label.as_str())).collect();
+            look::row(ui, help, "Frame rate", "", "Sets this game's target FPS. Turn off any separate frame-rate cheats before changing it.", |ui| {
+                look::segments(ui, &mut wanted, &options);
+            });
+            if wanted != previous {
+                settings.per_game.entry(game_key(id)).or_default().frame_rate = Some(wanted);
+            }
+        }
         look::row(ui, help, "VSync", "no tearing, in step with the monitor", "Classic and No queue show each picture in step with the monitor, without tearing. Classic lines pictures up and can stutter; No queue shows the newest one (where the graphics card can, else it is like Classic). Off doesn't wait and can tear. It changes at once.", |ui| {
             let mut mode = match (settings.vsync, settings.vsync_classic) { (false, _) => 0u8, (true, true) => 1, (true, false) => 2 };
             look::segments(ui, &mut mode, &[(0, tr("Off")), (1, tr("Classic")), (2, tr("No queue"))]);
@@ -1018,6 +1038,20 @@ impl Menus {
         look::row(ui, help, "Swap confirm and cancel", "", "Which button confirms in these menus. Off: A confirms and B cancels, as on a Nintendo controller. On: the other way round, for a PlayStation controller where X should confirm and O cancel. The game's buttons don't change.", |ui| {
             look::switch(ui, &mut settings.pad_swap_confirm);
         });
+        if let Some((id, profile)) = self.active_game {
+            let previous = settings.right_stick_for(id, profile);
+            let mut mapping = previous;
+            look::row(ui, help, "Right stick also presses the D-pad", "", "Maps the right stick to the D-pad for this game.", |ui| {
+                look::switch(ui, &mut mapping.enabled);
+            });
+            if mapping.enabled {
+                look::row(ui, help, "Invert horizontal D-pad mapping", "", "", |ui| { look::switch(ui, &mut mapping.invert_x); });
+                look::row(ui, help, "Invert vertical D-pad mapping", "", "", |ui| { look::switch(ui, &mut mapping.invert_y); });
+            }
+            if mapping != previous {
+                settings.per_game.entry(game_key(id)).or_default().right_stick_dpad = Some(mapping);
+            }
+        }
         let raw = settings.pad.raw.clone();
         egui::Grid::new("controller").num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
             for (i, (name, button)) in settings.pad.all_mut().into_iter().enumerate() {

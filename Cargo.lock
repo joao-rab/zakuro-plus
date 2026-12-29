@@ -4755,6 +4755,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "zakuro-standalone"
+version = "0.1.0"
+dependencies = [
+ "recomp3ds",
+ "serde",
+ "sha2",
+ "toml",
+ "zakuro",
+]
+
+[[package]]
 name = "zerocopy"
 version = "0.8.57"
 source = "registry+https://github.com/rust-lang/crates.io-index"

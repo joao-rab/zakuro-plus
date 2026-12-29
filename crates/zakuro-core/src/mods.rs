@@ -16,6 +16,9 @@ pub fn dir(data_dir: &Path, program_id: u64) -> PathBuf {
 
 /// a title's texture pack folder inside its mods folder, laid out like Citra's load/textures/<title id>
 pub fn textures(data_dir: &Path, program_id: u64) -> PathBuf {
+    if crate::game_layout() {
+        return data_dir.join("textures");
+    }
     dir(data_dir, program_id).join("textures")
 }
 

@@ -2,6 +2,7 @@
 
 pub mod camera;
 pub mod cheats;
+pub mod game_profile;
 pub mod enhancements;
 pub mod cro;
 pub mod download_play;
@@ -189,6 +190,8 @@ pub struct System {
     pub frames: u64,
     /// the console clock at boot, millis since 1900
     pub(crate) boot_clock: u64,
+    game_profile: Option<&'static game_profile::Profile>,
+    frame_rate: Option<u32>,
     /// Number of guest CPU cycles per vblank for this system.
     frame_cycles: u64,
     /// cycle the next end of frame work is due at
@@ -247,6 +250,11 @@ pub enum StepOutcome {
     Faulted,
 }
 
+/// Whether an embedding program uses the portable game directory layout.
+pub fn game_layout() -> bool {
+    std::env::var_os("ZAKURO_GAME_LAYOUT").is_some_and(|value| value == "1")
+}
+
 impl System {
     pub fn new(config: Config) -> System {
         let hz = std::env::var("ZAKURO_REFRESH").ok().and_then(|hz| hz.parse().ok()).unwrap_or(60);
@@ -257,7 +265,7 @@ impl System {
         let app_bytes = 64 * 1024 * 1024;
         let mut services = ServiceState::default();
         if let Some(dir) = &config.data_dir {
-            services.fs.user_dir = dir.join("user");
+            services.fs.user_dir = dir.join(if game_layout() { "saves" } else { "user" });
         }
         System {
             cpu: Cpu::new(),
@@ -290,6 +298,8 @@ impl System {
             history_index: 0,
             frames: 0,
             boot_clock,
+            game_profile: None,
+            frame_rate: None,
             frame_cycles,
             next_frame_boundary: frame_cycles,
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,

@@ -433,7 +433,6 @@ pub struct PadButtons {
     /// local: bindings to a controller's own button number, by the console button's name ("Start"), for the
     /// buttons the system knows no name for (gilrs's Unknown), which a Button can't hold
     pub raw: std::collections::BTreeMap<String, u32>,
-
 }
 
 impl Default for PadButtons {
@@ -680,10 +679,14 @@ impl Shortcuts {
     }
 }
 
+pub use zakuro_core::game_profile::RightStickDpad;
+
 /// what a game has of its own over the general settings, each one left out follows them
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameSettings {
+    pub frame_rate: Option<u32>,
+    pub right_stick_dpad: Option<RightStickDpad>,
     pub hardware_rasterizer: Option<bool>,
     pub resolution: Option<u32>,
     pub texture_packs: Option<bool>,
@@ -903,6 +906,17 @@ impl Settings {
             own.over(&mut settings);
         }
         settings
+    }
+
+    pub fn frame_rate_for(&self, id: u64, profile: &zakuro_core::game_profile::Profile) -> u32 {
+        let saved = self.per_game.get(&game_key(id)).and_then(|game| game.frame_rate);
+        profile.select(saved).fps
+    }
+
+    pub fn right_stick_for(&self, id: u64, profile: Option<&zakuro_core::game_profile::Profile>) -> RightStickDpad {
+        let own = self.per_game.get(&game_key(id)).and_then(|game| game.right_stick_dpad);
+        own.or_else(|| profile.map(|profile| profile.right_stick_dpad))
+            .unwrap_or_default()
     }
 
     /// does a game have anything of its own

@@ -428,7 +428,9 @@ mod preview {
             menus.cheats_open = true;
             menus.game(ui, "Example game", Some(0x0004000000123400), None, true, None, &[], 0, Some("saved 3 minutes ago"));
             let ctx = ui.ctx().clone();
-            menus.cheats(&ctx, &[("60 FPS".into(), true, String::new(), false)]);
+            menus.cheats(&ctx, &[crate::menus::CheatView {
+                index: 0, name: "60 FPS".into(), enabled: true, notes: String::new(), builtin: false,
+            }]);
         });
         for tab in 0..7 {
             for (name, size) in [(format!("settings_{tab}_wide"), (1280.0, 800.0)), (format!("settings_{tab}_narrow"), (800.0, 960.0))] {

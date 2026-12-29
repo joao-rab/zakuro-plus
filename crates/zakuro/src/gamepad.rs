@@ -5,7 +5,7 @@ use gilrs::{Axis, Button, EventType, Gamepad, Gilrs};
 use zakuro_core::services::hid::{InputState, PadState};
 
 use crate::pro_controller::{is_pro_controller, Report};
-use crate::settings::PadButtons;
+use crate::settings::{PadButtons, RightStickDpad};
 #[cfg(not(windows))]
 use crate::pro_controller::Controllers;
 #[cfg(windows)]
@@ -144,7 +144,11 @@ impl Gamepads {
     }
 
     /// what the controllers hold down, over what the keyboard does
-    pub fn apply(&self, mut state: InputState) -> InputState {
+    pub fn apply(&self, state: InputState) -> InputState {
+        self.apply_to_game(state, RightStickDpad::default())
+    }
+
+    pub fn apply_to_game(&self, mut state: InputState, dpad: RightStickDpad) -> InputState {
         let reports = self.pro.reports();
         for report in reports.iter() {
             for (button, bound) in self.buttons.map() {
@@ -152,7 +156,7 @@ impl Gamepads {
                     state.buttons.set(button, true);
                 }
             }
-            sticks(&mut state, report.left, report.right);
+            sticks(&mut state, report.left, report.right, dpad);
         }
         let Some(gilrs) = &self.gilrs else { return state };
         for (_, pad) in gilrs.gamepads() {
@@ -178,20 +182,20 @@ impl Gamepads {
                 }
             }
             // the d pad of some controllers is a pair of axes
-            let dpad = [
+            let axis_dpad = [
                 (PadState::RIGHT, pad.value(Axis::DPadX) > 0.5),
                 (PadState::LEFT, pad.value(Axis::DPadX) < -0.5),
                 (PadState::UP, pad.value(Axis::DPadY) > 0.5),
                 (PadState::DOWN, pad.value(Axis::DPadY) < -0.5),
             ];
-            for (button, held) in dpad {
+            for (button, held) in axis_dpad {
                 if held {
                     state.buttons.set(button, true);
                 }
             }
             let left = [pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY)];
             let right = [pad.value(Axis::RightStickX), pad.value(Axis::RightStickY)];
-            sticks(&mut state, left, right);
+            sticks(&mut state, left, right, dpad);
         }
         state
     }
@@ -199,7 +203,7 @@ impl Gamepads {
 
 /// the left stick is the circle pad and the right one the C stick, up positive like the console has it,
 /// each once it leans past the deadzone
-fn sticks(state: &mut InputState, [x, y]: [f32; 2], [cx, cy]: [f32; 2]) {
+fn sticks(state: &mut InputState, [x, y]: [f32; 2], [cx, cy]: [f32; 2], dpad: RightStickDpad) {
     if x.hypot(y) > DEADZONE {
         state.circle_x = x.clamp(-1.0, 1.0);
         state.circle_y = y.clamp(-1.0, 1.0);
@@ -208,7 +212,18 @@ fn sticks(state: &mut InputState, [x, y]: [f32; 2], [cx, cy]: [f32; 2]) {
         state.c_stick_x = cx.clamp(-1.0, 1.0);
         state.c_stick_y = cy.clamp(-1.0, 1.0);
     }
-
+    if dpad.enabled {
+        let x = if dpad.invert_x { -cx } else { cx };
+        let y = if dpad.invert_y { -cy } else { cy };
+        for (button, pressed) in [
+            (PadState::RIGHT, x > 0.5), (PadState::LEFT, x < -0.5),
+            (PadState::UP, y > 0.5), (PadState::DOWN, y < -0.5),
+        ] {
+            if pressed {
+                state.buttons.insert(button);
+            }
+        }
+    }
 }
 
 /// local: a controller button in a word or two, for combinations (L2 + R2)
@@ -297,6 +312,20 @@ mod tests {
             pads.pro = Controllers::simulated(vec![]);
             assert!(pads.poll().is_empty());
             assert!(!pads.apply(InputState::default()).buttons.contains(PadState::START));
+        }
+    }
+
+    #[test]
+    fn physical_right_stick_mapping_is_optional_and_invertible() {
+        for (mapping, expected) in [
+            (RightStickDpad::default(), PadState::empty()),
+            (RightStickDpad { enabled: true, ..RightStickDpad::default() }, PadState::RIGHT | PadState::UP),
+            (RightStickDpad { enabled: true, invert_x: true, invert_y: true }, PadState::LEFT | PadState::DOWN),
+        ] {
+            let mut state = InputState::default();
+            sticks(&mut state, [0.0, 0.0], [0.8, 0.7], mapping);
+            assert_eq!(state.buttons, expected);
+            assert_eq!((state.c_stick_x, state.c_stick_y), (0.8, 0.7));
         }
     }
 

@@ -1,0 +1,4 @@
+# Replace the fixture IDs with the title IDs of your supported builds.
+name = "Example Game"
+version = "0.1.0"
+title_ids = ["0004000000FFF100", "0004000000FFF200"]

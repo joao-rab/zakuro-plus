@@ -20,7 +20,7 @@ mod pro_controller;
 mod recompile;
 mod report;
 mod settings;
-mod zig;
+pub mod zig;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -72,9 +72,14 @@ pub fn run(linked: Option<Linked>) {
 
 /// runs the emulator like run does, w/ an overlay over the game
 pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+    run_args(linked, overlay, std::env::args().skip(1));
+}
+
+/// Runs Zakuro with arguments provided by an embedding program.
+pub fn run_args(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>, args: impl Iterator<Item = String>) {
     report::init();
 
-    let options = match cli::parse() {
+    let options = match cli::parse(args) {
         Ok(options) => options,
         Err(message) => {
             eprintln!("zakuro: {message}");
@@ -94,8 +99,12 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
 
     let data_dir = options.data.clone().map(PathBuf::from).or_else(default_data_dir);
     if let Some(dir) = &data_dir {
-        report::to_file(dir);
-        bring_saves(dir);
+        if zakuro_core::game_layout() {
+            report::to_file(&dir.join("logs"));
+        } else {
+            report::to_file(dir);
+            bring_saves(dir);
+        }
     }
 
     let window_fixed = settings.window_size;
@@ -636,7 +645,8 @@ impl ApplicationHandler for App {
         }
 
         let size = self.window_size();
-        let mut attributes = Window::default_attributes().with_title("Zakuro").with_inner_size(size);
+        let title = std::env::var("ZAKURO_WINDOW_TITLE").unwrap_or_else(|_| "Zakuro".to_owned());
+        let mut attributes = Window::default_attributes().with_title(title).with_inner_size(size);
         if let Some((x, y)) = self.options.at {
             attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
         } else if let Some((x, y)) = self.settings.window_position.filter(|_| self.settings.remember_position) {
@@ -889,7 +899,11 @@ impl App {
             }
             None => None,
         };
-        let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
+        let mut system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
+        if let Some((title, profile)) = system.title.as_ref().zip(system.game_profile()) {
+            let fps = self.settings.frame_rate_for(title.program_id(), profile);
+            system.set_frame_rate(Some(fps));
+        }
         let outdated = system.recompiled.as_ref().is_some_and(|code| code.outdated());
         // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
         let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
@@ -947,6 +961,8 @@ impl App {
         self.keyboard.release();
         self.paused = false;
         self.next_frame = Instant::now();
+        self.next_shown = self.next_frame;
+        self.pacing_grid = None;
         Ok(())
     }
 
@@ -1338,6 +1354,16 @@ impl App {
         self.active = self.settings.for_game(self.program_id());
         zakuro_core::recompiled::set_clock(self.settings.cpu_clock);
         if let Some(game) = &mut self.game {
+            if let Some((title, profile)) = game.system.title.as_ref().zip(game.system.game_profile()) {
+                let fps = self.settings.frame_rate_for(title.program_id(), profile);
+                let old_cycles = game.system.cycles_per_frame();
+                game.system.set_frame_rate(Some(fps));
+                if old_cycles != game.system.cycles_per_frame() {
+                    self.next_frame = Instant::now();
+                    self.next_shown = self.next_frame;
+                    self.pacing_grid = None;
+                }
+            }
             // local: the internal resolution changes right away, no reset
             game.system.set_resolution(self.active.resolution);
             if game.system.gpu.interpolates() != self.active.frame_interpolation {
@@ -1410,6 +1436,9 @@ impl App {
     /// the running game's texture dump directory
     fn dump_folder(&self) -> Option<PathBuf> {
         let data_dir = self.data_dir.as_ref()?;
+        if zakuro_core::game_layout() {
+            return self.program_id().map(|_| data_dir.join("texture-dump"));
+        }
         Some(data_dir.join("dump").join(format!("{:016X}", self.program_id()?)))
     }
 
@@ -1712,6 +1741,7 @@ impl App {
                 let Some(game) = &mut self.game else { return };
                 let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
                 let Some(cheat) = game.system.cheats.get_mut(index) else { return };
+                if cheat.is_managed() { return; }
                 cheat.enabled = on;
                 log::info!("{} {} {}", if cheat.builtin { "enhancement" } else { "cheat" }, cheat.name, if on { "on" } else { "off" });
                 if cheat.builtin {
@@ -1927,9 +1957,12 @@ impl App {
                 );
             }
             if let Some(window) = &self.window {
-                let title = match &self.game {
-                    Some(game) => format!("Zakuro - {} - {}", game.name, game.system.status_line()),
-                    None => "Zakuro".to_owned(),
+                let portable = std::env::var("ZAKURO_WINDOW_TITLE").ok();
+                let title = match (&self.game, portable) {
+                    (Some(game), Some(title)) => format!("{title} - {:.1} fps", game.fps),
+                    (None, Some(title)) => title,
+                    (Some(game), None) => format!("Zakuro - {} - {}", game.name, game.system.status_line()),
+                    (None, None) => "Zakuro".to_owned(),
                 };
                 window.set_title(&title);
             }
@@ -1964,7 +1997,12 @@ impl App {
             Some(replay) => replay.input(game.frame),
             // with --focus-pad, a window in front of the game keeps the controller
             None if self.options.focus_pad && !self.focused => self.keyboard.state(),
-            None => self.nav.for_game(self.gamepads.apply(self.keyboard.state())),
+            None => {
+                let mapping = game.system.title.as_ref().map_or_else(settings::RightStickDpad::default, |title| {
+                    self.settings.right_stick_for(title.program_id(), game.system.game_profile())
+                });
+                self.nav.for_game(self.gamepads.apply_to_game(self.keyboard.state(), mapping))
+            },
         };
         game.frame += 1;
         if let Some(recorder) = &mut game.recorder {
@@ -2166,6 +2204,8 @@ impl App {
         match loaded {
             Ok(()) => {
                 log::info!("loaded the state from {}", path.display());
+                self.next_shown = Instant::now();
+                self.pacing_grid = None;
                 self.menus.toast = Some((i18n::trf("Loaded slot {n}", &[("n", &slot.to_string())]), Instant::now()));
                 self.menus.menu_open = false;
                 // the overlay's line was about the memory b4, the next frame gives the one about the state
@@ -2226,6 +2266,7 @@ impl App {
             .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
             .map(ago);
         let program_id = self.program_id();
+        self.menus.active_game = program_id.map(|id| (id, self.game.as_ref().and_then(|game| game.system.game_profile())));
         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
         let show_fps = self.settings.show_fps;
         let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
@@ -2241,7 +2282,11 @@ impl App {
             }
         });
         let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
-            game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
+            game.system.cheats.iter().enumerate().filter(|(_, cheat)| !cheat.is_managed())
+                .map(|(index, cheat)| menus::CheatView {
+                    index, name: cheat.name.clone(), enabled: cheat.enabled,
+                    notes: cheat.notes.join("\n"), builtin: cheat.builtin,
+                }).collect::<Vec<_>>()
         });
         let corner = self.overlay_corner.clone().filter(|_| game.is_some());
         let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);

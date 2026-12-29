@@ -171,6 +171,8 @@ static TABLE: &[[&str; 7]] = &[
      "Le scorciatoie di Zakuro, sulla tastiera e sul controller. Una scorciatoia del controller può essere un pulsante o due tenuti insieme, come L2 + R2 o L3 + R3. Esc apre sempre il menu.",
      "Zakuro独自のショートカット（キーボードとコントローラー）。コントローラーのショートカットは1つのボタン、またはL2 + R2やL3 + R3のように同時に押す2つのボタンにできます。Escでいつでもメニューが開きます。"],
     // Display
+    ["Frame rate", "Taxa de quadros", "Fotogramas por segundo", "Fréquence d’images", "Bildrate", "Frequenza dei fotogrammi", "フレームレート"],
+    ["Sets this game's target FPS. Turn off any separate frame-rate cheats before changing it.", "Define o FPS alvo deste jogo. Desative cheats de FPS separados antes de mudar a taxa.", "Fija los FPS objetivo de este juego. Desactiva los trucos de FPS antes de cambiar la tasa.", "Définit les FPS cibles du jeu. Désactivez les codes de fréquence d’images avant de modifier ce réglage.", "Legt die Zielbildrate fest. Deaktiviere separate Bildraten-Cheats vor dem Ändern.", "Imposta gli FPS del gioco. Disattiva i trucchi per gli FPS prima di modificare l’impostazione.", "ゲームの目標FPSを設定します。変更前に別のFPSチートを無効にしてください。"],
     ["Window", "Janela", "Ventana", "Fenêtre", "Fenster", "Finestra", "ウィンドウ"],
     ["Custom", "Personalizado", "Personalizado", "Personnalisée", "Eigene", "Personalizzata", "カスタム"],
     ["{n}× the console", "{n}× o console", "{n}× la consola", "{n}× la console", "{n}× die Konsole", "{n}× la console", "本体の{n}倍"],
@@ -420,6 +422,10 @@ static TABLE: &[[&str; 7]] = &[
     ["Mute", "Mudo", "Silenciar", "Muet", "Stumm", "Muto", "ミュート"],
     ["No sound at all.", "Nenhum som.", "Sin ningún sonido.", "Aucun son.", "Gar kein Ton.", "Nessun suono.", "音を出しません。"],
     // Controls
+    ["Right stick also presses the D-pad", "Analógico direito também aciona o direcional", "La palanca derecha también acciona la cruceta", "Le stick droit actionne aussi la croix", "Rechter Stick betätigt auch das Steuerkreuz", "Lo stick destro aziona anche la croce", "右スティックで十字ボタンも操作"],
+    ["Maps the right stick to the D-pad for this game.", "Mapeia o analógico direito para o direcional neste jogo.", "Asigna la palanca derecha a la cruceta en este juego.", "Associe le stick droit à la croix pour ce jeu.", "Ordnet den rechten Stick in diesem Spiel dem Steuerkreuz zu.", "Associa lo stick destro alla croce in questo gioco.", "このゲームで右スティックを十字ボタンに割り当てます。"],
+    ["Invert horizontal D-pad mapping", "Inverter mapeamento horizontal do direcional", "Invertir el eje horizontal de la cruceta", "Inverser le mappage horizontal de la croix", "Horizontale Steuerkreuz-Zuordnung umkehren", "Inverti la mappatura orizzontale della croce", "十字ボタンの左右の割り当てを反転"],
+    ["Invert vertical D-pad mapping", "Inverter mapeamento vertical do direcional", "Invertir el eje vertical de la cruceta", "Inverser le mappage vertical de la croix", "Vertikale Steuerkreuz-Zuordnung umkehren", "Inverti la mappatura verticale della croce", "十字ボタンの上下の割り当てを反転"],
     ["Test: hold a key or button", "Teste: segure uma tecla ou botão", "Prueba: mantén una tecla o botón", "Test : maintenez une touche ou un bouton", "Test: eine Taste oder einen Knopf halten", "Prova: tieni premuto un tasto o un pulsante", "テスト：キーかボタンを押し続ける"],
     ["nothing", "nada", "nada", "rien", "nichts", "niente", "なし"],
     ["Held now: {now}", "Segurando agora: {now}", "Pulsado ahora: {now}", "Maintenu : {now}", "Jetzt gehalten: {now}", "Premuto ora: {now}", "押しているもの：{now}"],

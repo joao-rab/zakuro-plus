@@ -251,6 +251,10 @@ impl System {
         for cheat in self.cheats.iter_mut().filter(|cheat| cheat.builtin) {
             cheat.overwrote = overwrote.remove(&cheat.name).unwrap_or_default();
         }
+        if self.frame_rate.is_some() {
+            self.next_frame_boundary = self.cpu.cycles.saturating_add(self.frame_cycles);
+            crate::cheats::run_managed(self);
+        }
         // what was about to be shown, and the pace of the in between pictures, start again
         self.showing = [None, None, None];
         self.pacing = Pacing::default();

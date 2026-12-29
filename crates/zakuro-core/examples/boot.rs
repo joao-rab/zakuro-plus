@@ -195,6 +195,9 @@ fn main() {
         let (at, file) = spec.split_once(':')?;
         Some((at.parse().ok()?, file.to_owned()))
     });
+    if let Some(hz) = std::env::var("ZAKURO_FRAME_RATE").ok().and_then(|hz| hz.parse().ok()) {
+        system.set_frame_rate(Some(hz));
+    }
     let mut first = 0;
     if let Some(file) = std::env::var_os("ZAKURO_LOAD") {
         let started = std::time::Instant::now();

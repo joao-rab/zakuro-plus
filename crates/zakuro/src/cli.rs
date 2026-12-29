@@ -86,7 +86,7 @@ The system font cannot be generated: put a dump at sysdata/shared_font.bin, in
 the working directory or where saves live, for titles that render text with it.
 ";
 
-pub fn parse() -> Result<Options, String> {
+pub fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut rom = None;
     let mut options = Options {
         rom: None,
@@ -109,7 +109,7 @@ pub fn parse() -> Result<Options, String> {
         state_load: None,
     };
 
-    let mut args = std::env::args().skip(1);
+    let mut args = args;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {

@@ -219,7 +219,9 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
         }
     }
 
+    system.game_profile = crate::game_profile::detect(title.program_id(), &mut system.memory);
     system.title = Some(title);
+    system.set_frame_rate(None);
     Ok(system)
 }
 

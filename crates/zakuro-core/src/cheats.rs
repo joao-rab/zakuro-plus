@@ -23,6 +23,7 @@ pub struct Cheat {
     code: Vec<Option<Line>>,
     /// one of zakuro's enhancements, not the player's, stays out of the cheat file
     pub builtin: bool,
+    pub(crate) managed: bool,
     /// what an enhancement's code overwrote by addr, put back when it's turned off
     /// a player's cheat keeps what it wrote like in Citra, free money stays free money
     pub(crate) overwrote: BTreeMap<u32, Overwrote>,
@@ -73,7 +74,12 @@ pub fn is_code(line: &str) -> bool {
 impl Cheat {
     pub fn new(name: &str, lines: Vec<String>, notes: Vec<String>) -> Cheat {
         let code = lines.iter().map(|line| Line::parse(line)).collect();
-        Cheat { name: name.to_owned(), enabled: false, notes, lines, code, builtin: false, overwrote: BTreeMap::new() }
+        Cheat { name: name.to_owned(), enabled: false, notes, lines, code, builtin: false, managed: false, overwrote: BTreeMap::new() }
+    }
+
+    /// Controlled by a runtime setting, with its state tracked like an enhancement.
+    pub fn is_managed(&self) -> bool {
+        self.managed
     }
 
     pub fn lines(&self) -> &[String] {
@@ -202,13 +208,25 @@ impl CodeRanges {
 /// a cheat that changes code gets its recompiled bits rechecked,
 /// so the interpreter runs the funcs it changed and recompiled code those put back
 pub fn run(system: &mut System) {
-    if !system.cheats.iter().any(|cheat| cheat.enabled || !cheat.overwrote.is_empty()) {
+    run_filtered(system, |_| true);
+}
+
+/// Apply runtime patches before resuming, without rerunning player cheats.
+pub(crate) fn run_managed(system: &mut System) {
+    run_filtered(system, Cheat::is_managed);
+}
+
+fn run_filtered(system: &mut System, include: impl Fn(&Cheat) -> bool) {
+    if !system.cheats.iter().filter(|cheat| include(cheat)).any(|cheat| cheat.enabled || !cheat.overwrote.is_empty()) {
         return;
     }
     let mut ranges = CodeRanges::of(system);
     let pad = system.services.hid.previous.bits();
     for index in 0..system.cheats.len() {
         let cheat = &mut system.cheats[index];
+        if !include(cheat) {
+            continue;
+        }
         if !cheat.enabled && !cheat.overwrote.is_empty() {
             let overwrote = std::mem::take(&mut cheat.overwrote);
             log::info!("enhancement {} is off, {} bytes it changed go back", cheat.name, overwrote.len());
