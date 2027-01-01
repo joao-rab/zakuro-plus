@@ -98,6 +98,10 @@ pub enum ScreenLayout {
     BottomOnly,
     /// the top screen big, the bottom one small at its lower right
     LargeTop,
+    /// the top screen alone, w/ the bottom one drawn over one of its corners
+    /// percent is its width as a share of the top screen's, 0 hides it
+    /// corner is 0 top left, 1 top right, 2 bottom left, 3 bottom right
+    Overlay { percent: u8, corner: u8 },
 }
 
 /// the orientation of both screens, north is up
@@ -160,7 +164,7 @@ impl ScreenLayout {
         match self {
             ScreenLayout::Stacked => (top_width.max(320.0), 480.0),
             ScreenLayout::SideBySide => (top_width + 320.0, 240.0),
-            ScreenLayout::TopOnly => (top_width, 240.0),
+            ScreenLayout::TopOnly | ScreenLayout::Overlay { .. } => (top_width, 240.0),
             ScreenLayout::BottomOnly => (320.0, 240.0),
             ScreenLayout::LargeTop => (top_width + LARGE_TOP_BOTTOM.0 as f32, 240.0),
         }
@@ -223,6 +227,20 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
             })
         }
         ScreenLayout::TopOnly => None,
+        // drawn after the top screen, so it lands over it
+        ScreenLayout::Overlay { percent: 0, .. } => None,
+        ScreenLayout::Overlay { percent, corner } => {
+            let (full_width, full_height) = (top_w * scale, 240.0 * scale);
+            // never taller than the top screen
+            let width = (full_width * f32::from(percent.min(100)) / 100.0).min(full_height * 4.0 / 3.0);
+            let height = width * 0.75;
+            Some(Viewport {
+                x: if corner % 2 == 0 { 0.0 } else { full_width - width },
+                y: if corner < 2 { 0.0 } else { full_height - height },
+                width,
+                height,
+            })
+        }
         ScreenLayout::BottomOnly => Some(Viewport {
             x: 0.0,
             y: 0.0,
@@ -380,6 +398,17 @@ mod tests {
 
     fn bounds(viewport: Viewport) -> (f32, f32, f32, f32) {
         (viewport.x, viewport.y, viewport.width, viewport.height)
+    }
+
+    #[test]
+    fn the_overlay_sits_in_each_corner_of_the_top_screen() {
+        let at = |percent, corner| layout(800, 480, ScreenLayout::Overlay { percent, corner }, ScreenOrientation::North, TOP_WIDTH, false);
+        for (corner, x, y) in [(0, 0.0, 0.0), (1, 600.0, 0.0), (2, 0.0, 330.0), (3, 600.0, 330.0)] {
+            let (top, bottom) = at(25, corner);
+            assert_eq!(top.map(bounds), Some((0.0, 0.0, 800.0, 480.0)));
+            assert_eq!(bottom.map(bounds), Some((x, y, 200.0, 150.0)));
+        }
+        assert!(at(0, 3).1.is_none());
     }
 
     #[test]

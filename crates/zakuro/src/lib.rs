@@ -41,6 +41,7 @@ use library::Library;
 use menus::{Action, Menus};
 use present::Backend;
 use recompile::{Job, Stage, Toolchain, Wanted};
+use zakuro_gpu::ScreenLayout;
 use settings::{CameraSource, MicrophoneSource, Renderer, Screens, Settings};
 
 pub use zakuro_core::memory::Memory;
@@ -113,6 +114,8 @@ pub fn run_args(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>, a
         gamepads: gamepad::Gamepads::new(settings.pad.clone()),
         scale: options.scale.unwrap_or(settings.scale).max(1),
         layout: settings.layout,
+        arrangement: settings.layout.screens(),
+        touch_hidden: false,
         orientation: settings.orientation,
         top_shape: settings.top_shape,
         options,
@@ -440,6 +443,9 @@ struct App {
     scale: u32,
     /// how the screens are arranged
     layout: Screens,
+    /// local: the arrangement on screen, and whether the overlaid touch screen was put away
+    arrangement: ScreenLayout,
+    touch_hidden: bool,
     orientation: Orientation,
     /// how wide the top screen shows
     top_shape: settings::TopShape,
@@ -676,7 +682,7 @@ impl ApplicationHandler for App {
             Ok((window, mut backend)) => {
                 self.display_refresh = display_refresh(&window);
                 log::info!("presenting with the {} backend", backend.name());
-                backend.set_layout(self.layout.screens());
+                backend.set_layout(self.arrangement);
                 backend.set_orientation(self.orientation.screen_orientation());
                 backend.set_top_width(self.active.top_shape.width());
                 backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
@@ -1253,7 +1259,10 @@ impl App {
                 };
                 self.menus.toast = Some((i18n::tr(text).to_owned(), Instant::now()));
             }
-            ShortcutAction::Layout => self.set_layout(self.active.layout.next()),
+            ShortcutAction::Layout => {
+                self.touch_hidden = false;
+                self.set_layout(self.active.layout.next());
+            }
             ShortcutAction::OtherScreen => {
                 let other = self.active.layout.other_screen();
                 if other != self.active.layout {
@@ -1268,6 +1277,19 @@ impl App {
                 self.menus.toast = Some((i18n::tr(text).to_owned(), Instant::now()));
             }
             ShortcutAction::Fullscreen => self.toggle_fullscreen(),
+            // from the top screen alone it brings the overlay up, over it it hides and shows
+            ShortcutAction::ToggleTouch if self.game.is_some() => match self.active.layout {
+                Screens::Overlay => {
+                    self.touch_hidden = !self.touch_hidden;
+                    self.apply_layout();
+                    self.touch();
+                }
+                Screens::TopOnly => {
+                    self.touch_hidden = false;
+                    self.set_layout(Screens::Overlay);
+                }
+                _ => self.menus.toast = Some((i18n::tr("Pick the touch screen over the top one with the layout shortcut").to_owned(), Instant::now())),
+            },
             _ => {}
         }
         false
@@ -1282,7 +1304,7 @@ impl App {
     fn touch(&mut self) {
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
-        let (_, bottom) = layout(size.width, size.height, self.layout.screens(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
+        let (_, bottom) = layout(size.width, size.height, self.arrangement, self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
         // w/ the top screen alone there's nothing to touch
         let Some(bottom) = bottom else {
             self.keyboard.touch(None);
@@ -1505,6 +1527,14 @@ impl App {
             // local
             backend.set_vsync(self.settings.vsync, self.settings.vsync_classic);
         }
+        // the overlaid touch screen's size, corner and hiding change nothing about the window
+        let arrangement = self.arrangement_for(self.active.layout);
+        if arrangement != self.arrangement {
+            self.arrangement = arrangement;
+            if let Some(backend) = &mut self.backend {
+                backend.set_layout(arrangement);
+            }
+        }
         let scale = if self.options.scale.is_none() { self.active.scale.max(1) } else { self.scale };
         if scale != self.scale || self.active.layout != self.layout || self.active.orientation != self.orientation || self.active.top_shape != self.top_shape {
             self.scale = scale;
@@ -1512,7 +1542,7 @@ impl App {
             self.orientation = self.active.orientation;
             self.top_shape = self.active.top_shape;
             if let Some(backend) = &mut self.backend {
-                backend.set_layout(self.layout.screens());
+                backend.set_layout(self.arrangement);
                 backend.set_orientation(self.orientation.screen_orientation());
             }
             // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
@@ -1523,6 +1553,17 @@ impl App {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// local: a layout as the presenter takes it, the overlay w/ its size and corner
+    fn arrangement_for(&self, layout: Screens) -> ScreenLayout {
+        match layout {
+            Screens::Overlay => ScreenLayout::Overlay {
+                percent: if self.touch_hidden { 0 } else { self.active.touch_size.clamp(10, 60) },
+                corner: self.active.touch_corner as u8,
+            },
+            other => other.screens(),
         }
     }
 

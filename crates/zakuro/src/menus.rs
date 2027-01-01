@@ -14,7 +14,7 @@ use crate::look;
 use crate::recompile::{Job, Stage, Wanted};
 use crate::gamepad::button_name;
 use crate::settings::{
-    game_key, CameraSource, Filter, GameSettings, Keys, Language, MicrophoneSource, Orientation, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape,
+    game_key, CameraSource, Filter, GameSettings, Keys, Language, MicrophoneSource, Orientation, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape, TouchCorner,
 };
 
 /// what the user asked for
@@ -993,6 +993,11 @@ impl Menus {
         look::section(ui, "Screens");
         let options: Vec<(Screens, &str)> = Screens::ALL.iter().map(|&layout| (layout, layout.name())).collect();
         look::row(ui, help, "Layout", "a shortcut switches it while playing", "How the top and bottom screens are arranged in the window. F9 (by default, Settings > Shortcuts) switches the layout.", |ui| look::pick(ui, &mut settings.layout, &options));
+        look::row(ui, help, "Touch screen size", "", "The width of the touch screen drawn over the top one, as a share of it. F8 (by default, Settings > Shortcuts) shows and hides it.", |ui| {
+            ui.add(egui::Slider::new(&mut settings.touch_size, 10..=60).suffix("%"));
+        });
+        let options: Vec<(TouchCorner, &str)> = TouchCorner::ALL.iter().map(|&corner| (corner, corner.name())).collect();
+        look::row(ui, help, "Touch screen corner", "", "The corner of the top screen the touch screen is drawn over.", |ui| look::pick(ui, &mut settings.touch_corner, &options));
         let options: Vec<(Orientation, &str)> = Orientation::ALL.iter().map(|&o| (o, o.name())).collect();
         look::row(ui, help, "Rotation", "", "Turns the screens, for monitors on their side.", |ui| look::pick(ui, &mut settings.orientation, &options));
         let options: Vec<(TopShape, &str)> = TopShape::ALL.iter().map(|&shape| (shape, shape.name())).collect();

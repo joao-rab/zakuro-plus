@@ -26,10 +26,35 @@ pub enum Screens {
     TopOnly,
     BottomOnly,
     LargeTop,
+    Overlay,
+}
+
+/// local: the corner of the top screen the touch screen is drawn over
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomRight,
+}
+
+impl TouchCorner {
+    pub const ALL: [TouchCorner; 4] = [TouchCorner::TopLeft, TouchCorner::TopRight, TouchCorner::BottomLeft, TouchCorner::BottomRight];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TouchCorner::TopLeft => "Upper left",
+            TouchCorner::TopRight => "Upper right",
+            TouchCorner::BottomLeft => "Lower left",
+            TouchCorner::BottomRight => "Lower right",
+        }
+    }
 }
 
 impl Screens {
-    pub const ALL: [Screens; 5] = [Screens::Stacked, Screens::SideBySide, Screens::LargeTop, Screens::TopOnly, Screens::BottomOnly];
+    pub const ALL: [Screens; 6] = [Screens::Stacked, Screens::SideBySide, Screens::LargeTop, Screens::Overlay, Screens::TopOnly, Screens::BottomOnly];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -38,6 +63,7 @@ impl Screens {
             Screens::TopOnly => "Top screen only",
             Screens::BottomOnly => "Bottom screen only",
             Screens::LargeTop => "Big top screen, small bottom one",
+            Screens::Overlay => "Touch screen over the top one",
         }
     }
 
@@ -48,6 +74,8 @@ impl Screens {
             Screens::TopOnly => ScreenLayout::TopOnly,
             Screens::BottomOnly => ScreenLayout::BottomOnly,
             Screens::LargeTop => ScreenLayout::LargeTop,
+            // the size and corner come from the settings, see App::arrangement
+            Screens::Overlay => ScreenLayout::Overlay { percent: 25, corner: 3 },
         }
     }
 
@@ -545,10 +573,11 @@ pub enum ShortcutAction {
     TextureDump,
     Fullscreen,
     Blow,
+    ToggleTouch,
 }
 
 impl ShortcutAction {
-    pub const ALL: [ShortcutAction; 11] = [
+    pub const ALL: [ShortcutAction; 12] = [
         ShortcutAction::Menu,
         ShortcutAction::SaveState,
         ShortcutAction::NextSlot,
@@ -560,6 +589,7 @@ impl ShortcutAction {
         ShortcutAction::TextureDump,
         ShortcutAction::Fullscreen,
         ShortcutAction::Blow,
+        ShortcutAction::ToggleTouch,
     ];
 
     pub fn name(self) -> &'static str {
@@ -575,6 +605,7 @@ impl ShortcutAction {
             ShortcutAction::TextureDump => "Texture dump on / off",
             ShortcutAction::Fullscreen => "Fullscreen",
             ShortcutAction::Blow => "Blow into the mic, held",
+            ShortcutAction::ToggleTouch => "Show / hide the touch screen",
         }
     }
 }
@@ -594,6 +625,7 @@ pub struct Shortcuts {
     pub texture_dump: Shortcut,
     pub fullscreen: Shortcut,
     pub blow: Shortcut,
+    pub toggle_touch: Shortcut,
 }
 
 impl Default for Shortcuts {
@@ -610,6 +642,7 @@ impl Default for Shortcuts {
             texture_dump: Shortcut::new(Some(KeyCode::F10), &[]),
             fullscreen: Shortcut::new(Some(KeyCode::F11), &[]),
             blow: Shortcut::new(Some(KeyCode::KeyM), &[]),
+            toggle_touch: Shortcut::new(Some(KeyCode::F8), &[]),
         }
     }
 }
@@ -628,6 +661,7 @@ impl Shortcuts {
             ShortcutAction::TextureDump => &self.texture_dump,
             ShortcutAction::Fullscreen => &self.fullscreen,
             ShortcutAction::Blow => &self.blow,
+            ShortcutAction::ToggleTouch => &self.toggle_touch,
         }
     }
 
@@ -644,6 +678,7 @@ impl Shortcuts {
             ShortcutAction::TextureDump => &mut self.texture_dump,
             ShortcutAction::Fullscreen => &mut self.fullscreen,
             ShortcutAction::Blow => &mut self.blow,
+            ShortcutAction::ToggleTouch => &mut self.toggle_touch,
         }
     }
 
@@ -733,6 +768,10 @@ pub struct Settings {
     pub scale: u32,
     #[serde(deserialize_with = "or_default")]
     pub layout: Screens,
+    /// local: the overlaid touch screen's width, percent of the top screen's
+    pub touch_size: u8,
+    #[serde(deserialize_with = "or_default")]
+    pub touch_corner: TouchCorner,
     #[serde(deserialize_with = "or_default")]
     pub orientation: Orientation,
     /// how the screens' pixels look scaled up
@@ -821,6 +860,8 @@ impl Default for Settings {
             recompiled: true,
             scale: 2,
             layout: Screens::Stacked,
+            touch_size: 25,
+            touch_corner: TouchCorner::BottomRight,
             orientation: Orientation::North,
             filter: Filter::Smooth,
             integer_scale: false,
