@@ -273,6 +273,7 @@ static TABLE: &[[&str; 7]] = &[
     ["Lower right", "Inferior direito", "Abajo a la derecha", "En bas à droite", "Unten rechts", "In basso a destra", "右下"],
     ["Show / hide the touch screen", "Mostrar / esconder a tela de toque", "Mostrar / ocultar la pantalla táctil", "Afficher / masquer l’écran tactile", "Touchscreen ein-/ausblenden", "Mostra / nascondi il touch screen", "タッチ画面の表示／非表示"],
     ["Pick the touch screen over the top one with the layout shortcut", "Escolha a tela de toque sobre a de cima com o atalho de layout", "Elige la táctil sobre la superior con el atajo de disposición", "Choisissez l’écran tactile sur celui du haut avec le raccourci de disposition", "Wähle den Touchscreen über dem oberen mit dem Anordnungs-Kürzel", "Scegli il touch screen sopra quello superiore con la scorciatoia di disposizione", "配置ショートカットでタッチ画面の重ね表示を選んでください"],
+    ["Swap the overlaid screens", "Trocar as telas sobrepostas", "Intercambiar las pantallas superpuestas", "Intervertir les écrans superposés", "Überlagerte Bildschirme tauschen", "Scambia gli schermi sovrapposti", "重ねた画面を入れ替える"],
     ["0 degree", "0 graus", "0 grados", "0 degré", "0 Grad", "0 gradi", "0度"],
     ["90 degree", "90 graus", "90 grados", "90 degrés", "90 Grad", "90 gradi", "90度"],
     ["180 degree", "180 graus", "180 grados", "180 degrés", "180 Grad", "180 gradi", "180度"],

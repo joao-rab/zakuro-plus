@@ -116,6 +116,7 @@ pub fn run_args(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>, a
         layout: settings.layout,
         arrangement: settings.layout.screens(),
         touch_hidden: false,
+        screens_swapped: false,
         orientation: settings.orientation,
         top_shape: settings.top_shape,
         options,
@@ -445,6 +446,7 @@ struct App {
     layout: Screens,
     /// local: the arrangement on screen, and whether the overlaid touch screen was put away
     arrangement: ScreenLayout,
+    screens_swapped: bool,
     touch_hidden: bool,
     orientation: Orientation,
     /// how wide the top screen shows
@@ -1261,6 +1263,7 @@ impl App {
             }
             ShortcutAction::Layout => {
                 self.touch_hidden = false;
+                self.screens_swapped = false;
                 self.set_layout(self.active.layout.next());
             }
             ShortcutAction::OtherScreen => {
@@ -1277,6 +1280,17 @@ impl App {
                 self.menus.toast = Some((i18n::tr(text).to_owned(), Instant::now()));
             }
             ShortcutAction::Fullscreen => self.toggle_fullscreen(),
+            // which of the two is the big one, in the overlaid layout
+            ShortcutAction::SwapScreens => {
+                if self.active.layout == Screens::Overlay {
+                    self.screens_swapped = !self.screens_swapped;
+                    self.apply_layout();
+                    self.touch();
+                } else {
+                    let text = "Pick the touch screen over the top one with the layout shortcut";
+                    self.menus.toast = Some((i18n::tr(text).to_owned(), Instant::now()));
+                }
+            }
             // from the top screen alone it brings the overlay up, over it it hides and shows
             ShortcutAction::ToggleTouch if self.game.is_some() => match self.active.layout {
                 Screens::Overlay => {
@@ -1304,7 +1318,7 @@ impl App {
     fn touch(&mut self) {
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
-        let (_, bottom) = layout(size.width, size.height, self.arrangement, self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
+        let (top, bottom) = layout(size.width, size.height, self.arrangement, self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
         // w/ the top screen alone there's nothing to touch
         let Some(bottom) = bottom else {
             self.keyboard.touch(None);
@@ -1312,7 +1326,9 @@ impl App {
         };
         let x = self.cursor.0 - bottom.x;
         let y = self.cursor.1 - bottom.y;
-        let inside = x >= 0.0 && y >= 0.0 && x < bottom.width && y < bottom.height;
+        let covered = matches!(self.arrangement, ScreenLayout::Overlay { swapped: true, .. })
+            && top.is_some_and(|top| (top.x..top.x + top.width).contains(&self.cursor.0) && (top.y..top.y + top.height).contains(&self.cursor.1));
+        let inside = !covered && x >= 0.0 && y >= 0.0 && x < bottom.width && y < bottom.height;
         self.keyboard.touch((self.mouse_down && inside).then(|| {
             let (u, v) = (x / bottom.width, y / bottom.height);
             let (u, v) = match self.orientation {
@@ -1562,6 +1578,7 @@ impl App {
             Screens::Overlay => ScreenLayout::Overlay {
                 percent: if self.touch_hidden { 0 } else { self.active.touch_size.clamp(10, 60) },
                 corner: self.active.touch_corner as u8,
+                swapped: self.screens_swapped,
             },
             other => other.screens(),
         }

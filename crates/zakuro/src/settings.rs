@@ -75,7 +75,7 @@ impl Screens {
             Screens::BottomOnly => ScreenLayout::BottomOnly,
             Screens::LargeTop => ScreenLayout::LargeTop,
             // the size and corner come from the settings, see App::arrangement
-            Screens::Overlay => ScreenLayout::Overlay { percent: 25, corner: 3 },
+            Screens::Overlay => ScreenLayout::Overlay { percent: 25, corner: 3, swapped: false },
         }
     }
 
@@ -574,10 +574,11 @@ pub enum ShortcutAction {
     Fullscreen,
     Blow,
     ToggleTouch,
+    SwapScreens,
 }
 
 impl ShortcutAction {
-    pub const ALL: [ShortcutAction; 12] = [
+    pub const ALL: [ShortcutAction; 13] = [
         ShortcutAction::Menu,
         ShortcutAction::SaveState,
         ShortcutAction::NextSlot,
@@ -590,6 +591,7 @@ impl ShortcutAction {
         ShortcutAction::Fullscreen,
         ShortcutAction::Blow,
         ShortcutAction::ToggleTouch,
+        ShortcutAction::SwapScreens,
     ];
 
     pub fn name(self) -> &'static str {
@@ -606,6 +608,7 @@ impl ShortcutAction {
             ShortcutAction::Fullscreen => "Fullscreen",
             ShortcutAction::Blow => "Blow into the mic, held",
             ShortcutAction::ToggleTouch => "Show / hide the touch screen",
+            ShortcutAction::SwapScreens => "Swap the overlaid screens",
         }
     }
 }
@@ -626,6 +629,7 @@ pub struct Shortcuts {
     pub fullscreen: Shortcut,
     pub blow: Shortcut,
     pub toggle_touch: Shortcut,
+    pub swap_screens: Shortcut,
 }
 
 impl Default for Shortcuts {
@@ -643,6 +647,7 @@ impl Default for Shortcuts {
             fullscreen: Shortcut::new(Some(KeyCode::F11), &[]),
             blow: Shortcut::new(Some(KeyCode::KeyM), &[]),
             toggle_touch: Shortcut::new(Some(KeyCode::F8), &[]),
+            swap_screens: Shortcut::new(Some(KeyCode::F7), &[]),
         }
     }
 }
@@ -662,6 +667,7 @@ impl Shortcuts {
             ShortcutAction::Fullscreen => &self.fullscreen,
             ShortcutAction::Blow => &self.blow,
             ShortcutAction::ToggleTouch => &self.toggle_touch,
+            ShortcutAction::SwapScreens => &self.swap_screens,
         }
     }
 
@@ -679,6 +685,7 @@ impl Shortcuts {
             ShortcutAction::Fullscreen => &mut self.fullscreen,
             ShortcutAction::Blow => &mut self.blow,
             ShortcutAction::ToggleTouch => &mut self.toggle_touch,
+            ShortcutAction::SwapScreens => &mut self.swap_screens,
         }
     }
 

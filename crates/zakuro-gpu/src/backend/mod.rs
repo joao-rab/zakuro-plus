@@ -101,7 +101,8 @@ pub enum ScreenLayout {
     /// the top screen alone, w/ the bottom one drawn over one of its corners
     /// percent is its width as a share of the top screen's, 0 hides it
     /// corner is 0 top left, 1 top right, 2 bottom left, 3 bottom right
-    Overlay { percent: u8, corner: u8 },
+    /// swapped turns the two around: the bottom screen big, the top one small over it
+    Overlay { percent: u8, corner: u8, swapped: bool },
 }
 
 /// the orientation of both screens, north is up
@@ -194,13 +195,13 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
         scale = scale.floor();
     }
 
-    let top = (arrangement != ScreenLayout::BottomOnly).then_some(Viewport {
+    let mut top = (arrangement != ScreenLayout::BottomOnly).then_some(Viewport {
         x: 0.0,
         y: 0.0,
         width: top_w * scale,
         height: 240.0 * scale,
     });
-    let bottom = match arrangement {
+    let mut bottom = match arrangement {
         // the bottom screen is narrower, so it's centered under the top one
         ScreenLayout::Stacked => Some(Viewport {
             x: (layout_width - 320.0) / 2.0 * scale,
@@ -228,8 +229,8 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
         }
         ScreenLayout::TopOnly => None,
         // drawn after the top screen, so it lands over it
-        ScreenLayout::Overlay { percent: 0, .. } => None,
-        ScreenLayout::Overlay { percent, corner } => {
+        ScreenLayout::Overlay { percent: 0, swapped: false, .. } => None,
+        ScreenLayout::Overlay { percent, corner, .. } => {
             let (full_width, full_height) = (top_w * scale, 240.0 * scale);
             // never taller than the top screen
             let width = (full_width * f32::from(percent.min(100)) / 100.0).min(full_height * 4.0 / 3.0);
@@ -248,6 +249,20 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
             height: 240.0 * scale,
         }),
     };
+
+    if let ScreenLayout::Overlay { percent, corner, swapped: true } = arrangement {
+        let (full_width, full_height) = (top_w * scale, 240.0 * scale);
+        bottom = Some(Viewport { x: (full_width - 320.0 * scale) / 2.0, y: 0.0, width: 320.0 * scale, height: full_height });
+        // the top screen keeps its own shape, never wider than the window's canvas
+        let width = full_width * f32::from(percent.min(100)) / 100.0;
+        let height = width * 240.0 / top_w;
+        top = (percent > 0).then_some(Viewport {
+            x: if corner % 2 == 0 { 0.0 } else { full_width - width },
+            y: if corner < 2 { 0.0 } else { full_height - height },
+            width,
+            height,
+        });
+    }
 
     let canvas_width = layout_width * scale;
     let canvas_height = layout_height * scale;
@@ -320,7 +335,14 @@ pub enum Shown {
 /// side by side shows the left one's twice otherwise so a 3D TV keeps its halves
 pub fn place(window_width: u32, window_height: u32, arrangement: ScreenLayout, orientation: ScreenOrientation, top_width: f32, integer: bool, stereo: Stereo, right: bool) -> Vec<(Viewport, Shown)> {
     let screens = |(top, bottom): (Option<Viewport>, Option<Viewport>), eye: Shown| {
-        top.map(|viewport| (viewport, eye)).into_iter().chain(bottom.map(|viewport| (viewport, Shown::Bottom)))
+        let (top, bottom) = (top.map(|viewport| (viewport, eye)), bottom.map(|viewport| (viewport, Shown::Bottom)));
+        // they're drawn in this order, the small one last so it lands over the big one
+        match arrangement {
+            ScreenLayout::Overlay { swapped: true, .. } => [bottom, top],
+            _ => [top, bottom],
+        }
+        .into_iter()
+        .flatten()
     };
     let (first, second) = match (right, stereo.swap) {
         (false, _) => (Shown::Top, Shown::Top),
@@ -401,8 +423,20 @@ mod tests {
     }
 
     #[test]
+    fn the_swapped_overlay_puts_the_small_top_screen_over_the_bottom_one() {
+        let arrangement = ScreenLayout::Overlay { percent: 25, corner: 3, swapped: true };
+        let (top, bottom) = layout(800, 480, arrangement, ScreenOrientation::North, TOP_WIDTH, false);
+        let (top, bottom) = (top.unwrap(), bottom.unwrap());
+        assert_eq!((bottom.x, bottom.y, bottom.width, bottom.height), (80.0, 0.0, 640.0, 480.0));
+        assert_eq!((top.x, top.y, top.width, top.height), (600.0, 360.0, 200.0, 120.0));
+        let stereo = Stereo { mode: StereoMode::Off, swap: false };
+        let shown = place(800, 480, arrangement, ScreenOrientation::North, TOP_WIDTH, false, stereo, false);
+        assert_eq!(shown.iter().map(|(_, shown)| *shown).collect::<Vec<_>>(), [Shown::Bottom, Shown::Top]);
+    }
+
+    #[test]
     fn the_overlay_sits_in_each_corner_of_the_top_screen() {
-        let at = |percent, corner| layout(800, 480, ScreenLayout::Overlay { percent, corner }, ScreenOrientation::North, TOP_WIDTH, false);
+        let at = |percent, corner| layout(800, 480, ScreenLayout::Overlay { percent, corner, swapped: false }, ScreenOrientation::North, TOP_WIDTH, false);
         for (corner, x, y) in [(0, 0.0, 0.0), (1, 600.0, 0.0), (2, 0.0, 330.0), (3, 600.0, 330.0)] {
             let (top, bottom) = at(25, corner);
             assert_eq!(top.map(bounds), Some((0.0, 0.0, 800.0, 480.0)));
